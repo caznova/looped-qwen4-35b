@@ -1,5 +1,9 @@
 """2-GPU Pipeline Loader & Batched Hybrid KV+GDN+PLE Cached Generator for `LoopedQwen4Exp`.
 
+Dual-arch: both `Qwen/Qwen3.8-Flash-Next-FP8` (`qwen4_exp`, 48L, FP8) and `OpenUncensored/Qwen4-35B-A3B-Uncensored`
+(`qwen4_moe`, 40L, BF16, 128 PLE shards) are loaded through the same code path (`arch.py` resolves the
+`transformers` classes; the pipeline split defaults to `num_layers // 2`, i.e. `24` for 48L and `20` for 40L).
+
 Eliminates `vLLM` V1 hybrid-cache incompatibility on `qwen4_exp` while pinning 100% of all 48
 decoder layers in VRAM across `2x RTX PRO 6000 Blackwell` (`192 GB`) or `2x H100 NVL` (`188 GB`):
   * `cuda:0`: `embed_tokens` + `layers[0..23]` (`~63.8 GiB` VRAM; `51.2 GiB` L1 PLE FP8 table in host RAM)
@@ -22,12 +26,22 @@ import torch.nn.functional as F
 from torch import nn
 
 from .anchor_store import (
+    PLE_SHARD_KEY_RE,
     SelectiveQwen4ExpCausalLM,
     SequentialSafetensorShard,
     ShardedFP8Embedding,
+    _detect_fp8_experts,
+    _normalize_text_config_dict,
+    _text_config_dict,
     select_fp8_shard_filenames,
 )
-from .h200_kernels import FP8RoutedExperts, patched_qwen4_attention_forward
+from .arch import _resolve_qwen4_transformers_classes, arch_from_raw_config
+from .h200_kernels import (
+    FP8RoutedExperts,
+    compact_indexer_raw_keys,
+    indexer_raw_key_store,
+    patched_qwen4_attention_forward,
+)
 from .loop_math import apply_loop_cd_hidden
 from .model import (
     HAS_FLA,
@@ -48,13 +62,12 @@ def _cached_gdn_forward_gva_safe(
     """Cached GDN forward (`prefill` + `S=1` decode) safe for GVA (`H_k != H_v`) under `fla==0.4.0`
     and free of `T: tl.constexpr` / `NB: tl.constexpr` Triton recompilations on variable lengths.
     """
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
-        apply_mask_to_padding_states,
-        causal_conv1d_fn,
-        causal_conv1d_update,
-        torch_chunk_gated_delta_rule,
-        torch_recurrent_gated_delta_rule,
-    )
+    arch = _resolve_qwen4_transformers_classes(getattr(getattr(gdn, "config", None), "model_type", None))
+    apply_mask_to_padding_states = arch.apply_mask_to_padding_states
+    causal_conv1d_fn = arch.causal_conv1d_fn
+    causal_conv1d_update = arch.causal_conv1d_update
+    torch_chunk_gated_delta_rule = arch.chunk_gated_delta_rule
+    torch_recurrent_gated_delta_rule = arch.recurrent_gated_delta_rule
 
     hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
     batch_size, seq_len, _ = hidden_states.shape
@@ -76,6 +89,14 @@ def _cached_gdn_forward_gva_safe(
         state_len = conv_state.shape[-1]
         hidden_new = torch.cat([conv_state, mixed_qkv], dim=-1)
         conv_state.copy_(hidden_new[:, :, -state_len:])
+        # `transformers>=5.26` stock decode path bumps the layer's cumulative length after the in-place conv
+        # update; mirror it so `cache.get_seq_length(layer_idx)` stays truthful for our manual update as well.
+        increase_count = getattr(cache, "increase_count", None)
+        if increase_count is not None:
+            try:
+                increase_count(gdn.layer_idx, 0)
+            except TypeError:  # older signature without `state_idx`
+                increase_count(gdn.layer_idx)
         out_c = (hidden_new[:, :, -k_sz:].float() * w_conv.float().unsqueeze(0)).sum(dim=-1, keepdim=True)
         if gdn.conv1d.bias is not None:
             out_c = out_c + gdn.conv1d.bias.float().view(1, -1, 1)
@@ -185,50 +206,57 @@ def _module_device(mod: nn.Module) -> torch.device:
 def load_qwen4_fp8_pipeline_2gpu(
     model_dir: str | Path,
     *,
-    split_layer: int = 24,
+    split_layer: Optional[int] = None,
     dev0: torch.device | str = "cuda:0",
     dev1: torch.device | str = "cuda:1",
     ple_device: torch.device | str = "cpu",
     compute_dtype: torch.dtype = torch.bfloat16,
 ) -> SelectiveQwen4ExpCausalLM:
-    """Stream all 48 `Qwen/Qwen3.8-Flash-Next-FP8` text layers across `(dev0, dev1)` via `64 MB` `os.pread`
-    + `POSIX_FADV_DONTNEED`, keeping `51.2 GiB` L1 PLE FP8 embedding on `ple_device` (`cpu`).
-    """
-    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
-        Qwen4ExpTextModel,
-        Qwen4ExpTextRotaryEmbedding,
-        _build_layer_multipliers,
-    )
+    """Stream all text layers of a Qwen4 checkpoint across `(dev0, dev1)` via `64 MB` `os.pread`
+    + `POSIX_FADV_DONTNEED`, keeping the L1 PLE table on `ple_device` (`cpu`):
+    `51.2 GiB` FP8 for `Qwen/Qwen3.8-Flash-Next-FP8` (`qwen4_exp`, 48L), BF16 `ngram_embedding` for
+    `OpenUncensored/Qwen4-35B-A3B-Uncensored` (`qwen4_moe`, 40L, 128 shards).
 
+    `split_layer=None` (default) auto-splits at `num_layers // 2` (`24` for 48L, `20` for 40L); rotary embeddings
+    are re-materialized per arch from the text config on both devices.
+    """
     model_path = Path(model_dir)
     d0 = torch.device(dev0)
     d1 = torch.device(dev1)
     ple_d = torch.device(ple_device)
 
     raw_cfg = json.loads((model_path / "config.json").read_text(encoding="utf-8"))
-    tcfg_dict = dict(raw_cfg.get("text_config", raw_cfg))
-    if "layer_types" in tcfg_dict and tcfg_dict["layer_types"] is not None:
-        tcfg_dict["layer_types"] = [
-            "indexed_attention" if lt == "full_attention" else lt for lt in tcfg_dict["layer_types"]
-        ]
-    text_cfg = Qwen4ExpTextConfig.from_dict(tcfg_dict)
+    arch = arch_from_raw_config(raw_cfg)
+    tcfg_dict = _normalize_text_config_dict(_text_config_dict(raw_cfg))
+    text_cfg = arch.TextConfig.from_dict(tcfg_dict)
     text_cfg._attn_implementation = "sdpa"
 
     with torch.device("meta"):
-        text_model = Qwen4ExpTextModel(text_cfg)
+        text_model = arch.TextModel(text_cfg)
         lm_head = nn.Linear(text_cfg.hidden_size, text_cfg.vocab_size, bias=False, dtype=compute_dtype)
 
-    text_model.rotary_emb = Qwen4ExpTextRotaryEmbedding(config=text_cfg).to(d0)
+    num_layers = int(text_cfg.num_hidden_layers)
+    if split_layer is None:
+        split_layer = num_layers // 2
+
+    text_model.rotary_emb = arch.TextRotaryEmbedding(config=text_cfg).to(d0)
     text_model.rotary_emb_dev1 = (
-        text_model.rotary_emb if d0 == d1 else Qwen4ExpTextRotaryEmbedding(config=text_cfg).to(d1)
+        text_model.rotary_emb if d0 == d1 else arch.TextRotaryEmbedding(config=text_cfg).to(d1)
     )
 
-    num_layers = int(text_cfg.num_hidden_layers)
     E = int(text_cfg.num_experts)
     I = int(text_cfg.moe_intermediate_size)
     H = int(text_cfg.hidden_size)
-    has_fp8_experts = "quantization_config" in raw_cfg and raw_cfg["quantization_config"].get("quant_method") == "fp8"
+
+    idx_file = model_path / "model.safetensors.index.json"
+    if idx_file.exists():
+        weight_map: Dict[str, str] = json.loads(idx_file.read_text(encoding="utf-8"))["weight_map"]
+    else:
+        single = "model.safetensors"
+        hdr_only = SequentialSafetensorShard(model_path / single, load_data=False)
+        weight_map = {k: single for k in hdr_only.keys()}
+
+    has_fp8_experts = _detect_fp8_experts(raw_cfg, weight_map)
     exp_dtype = torch.float8_e4m3fn if has_fp8_experts else compute_dtype
 
     def _layer_dev(lid: int) -> torch.device:
@@ -250,7 +278,7 @@ def load_qwen4_fp8_pipeline_2gpu(
             ng = layer.ple.ple_embedding
             old_emb = ng.ngram_embedding
             ng.layer_multipliers = nn.Buffer(
-                _build_layer_multipliers(ng.unigram_vocab_size, ng.ngram_size, ng.ple_layer_index, ng.seed).to(ldev)
+                arch.build_layer_multipliers(ng.unigram_vocab_size, ng.ngram_size, ng.ple_layer_index, ng.seed).to(ldev)
             )
             ng.ngram_heads_vocab_sizes = nn.Buffer(torch.tensor(ng.head_vocab_sizes, dtype=torch.long, device=ldev))
             ng.ngram_heads_offsets = nn.Buffer(torch.tensor(ng.head_offsets, dtype=torch.long, device=ldev))
@@ -264,19 +292,9 @@ def load_qwen4_fp8_pipeline_2gpu(
                 )
                 ng.ngram_embedding.weight.requires_grad_(False)
 
-    idx_file = model_path / "model.safetensors.index.json"
-    if idx_file.exists():
-        weight_map: Dict[str, str] = json.loads(idx_file.read_text(encoding="utf-8"))["weight_map"]
-    else:
-        single = "model.safetensors"
-        hdr_only = SequentialSafetensorShard(model_path / single, load_data=False)
-        weight_map = {k: single for k in hdr_only.keys()}
+    needed_shards = select_fp8_shard_filenames(weight_map, mode="full_text", core_start=num_layers // 3)
 
-    needed_shards = select_fp8_shard_filenames(weight_map, mode="full_text", core_start=16)
-
-    ple_shard_re = re.compile(
-        r"^model\.language_model\.layers\.(\d+)\.ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight$"
-    )
+    ple_shard_re = PLE_SHARD_KEY_RE
     ple_shard_rows: Dict[Tuple[int, int], Tuple[str, str, int]] = {}
     shards_with_ple: Dict[str, List[Tuple[int, int, str]]] = {}
     for k, sfile in weight_map.items():
@@ -422,6 +440,18 @@ def load_qwen4_fp8_pipeline_2gpu(
     wrapper.dev0 = d0
     wrapper.dev1 = d1
 
+    # Tied-embedding checkpoints store no `lm_head.weight` -> share `embed_tokens` (copied onto `d1`)
+    if (
+        lm_head is not None
+        and getattr(text_cfg, "tie_word_embeddings", False)
+        and lm_head.weight.device.type == "meta"
+        and text_model.embed_tokens is not None
+        and text_model.embed_tokens.weight.device.type != "meta"
+    ):
+        lm_head.weight = nn.Parameter(
+            text_model.embed_tokens.weight.to(device=d1, dtype=compute_dtype), requires_grad=False
+        )
+
     meta_names = [
         name
         for name, t in list(wrapper.named_parameters()) + list(wrapper.named_buffers())
@@ -429,7 +459,13 @@ def load_qwen4_fp8_pipeline_2gpu(
     ]
     if meta_names:
         raise RuntimeError(f"2-GPU pipeline loader left {len(meta_names)} meta tensors: {meta_names[:10]}")
+    wrapper.arch = arch  # type: ignore[attr-defined]
+    wrapper.has_fp8_experts = bool(has_fp8_experts)  # type: ignore[attr-defined]
     return wrapper
+
+
+#: Architecture-agnostic alias of `load_qwen4_fp8_pipeline_2gpu` (auto-splits at `num_layers // 2`).
+load_qwen4_pipeline_2gpu = load_qwen4_fp8_pipeline_2gpu
 
 
 def bind_loop_pipeline_devices(loop_model: LoopedQwen4Exp) -> LoopedQwen4Exp:
@@ -737,12 +773,14 @@ class GeneratedSample:
 
 
 def _compact_hybrid_cache(cache, keep_idx_cpu: torch.Tensor) -> None:
-    """Slice active batch rows `keep_idx_cpu` in-place across initialized QSA, GDN, and PLE cache layers."""
+    """Slice active batch rows `keep_idx_cpu` in-place across initialized QSA, GDN, and PLE cache layers
+    (plus the per-layer raw QSA indexer key side-store on `transformers>=5.26`)."""
     for layer in cache.layers:
         if hasattr(layer, "is_conv_states_initialized"):
             layer.reorder_cache(keep_idx_cpu)
         elif getattr(layer, "is_initialized", False) and getattr(layer, "keys", None) is not None and layer.keys.numel() > 0:
             layer.reorder_cache(keep_idx_cpu)
+    compact_indexer_raw_keys(cache, keep_idx_cpu)
 
 
 class BatchedLoopedKVGenerator:

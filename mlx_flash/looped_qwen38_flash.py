@@ -1,14 +1,16 @@
-"""Looped Qwen3.8-Flash-Next (``qwen4_exp``): recurrent-depth wrapper around the
-frozen 48-layer hybrid GatedDeltaNet + QSA + 512-expert MoE + PLE + 4-stream
+"""Looped Qwen4-family (``qwen4_exp`` / ``qwen4_moe``): recurrent-depth wrapper
+around any frozen hybrid GatedDeltaNet + QSA + MoE + PLE + multi-stream
 Hyper-Connection checkpoint, with native ``Qwen4ExpMTP``, ``LoopCD-Hidden``,
-and ``DFlash2`` hooks.
+and ``DFlash2`` hooks. All layer counts / widths are read from the base model
+(``len(layers)``, ``hidden_size``, ``hc_count``); nothing is hardcoded.
 
-Default 48-layer structure (12 hybrid macro-blocks of 3x GatedDeltaNet + 1x QSA,
-with ``PLE`` at 1-indexed ``ple_layer_ids=[2]`` -> physical ``layers[1]``):
+Example splits (hybrid macro-blocks of 3x GatedDeltaNet + 1x QSA, with ``PLE``
+at 1-indexed ``ple_layer_ids=[2]`` -> physical ``layers[1]``):
 
-    prelude  layers  0..15   (4 macro-blocks, includes PLE @ L1, run once, frozen)
-    core     layers 16..31   (4 macro-blocks = 16 layers, run T times)
-    coda     layers 32..47   (4 macro-blocks, run once, frozen + optional LoRA)
+    Qwen3.8-Flash-Next (48L, ``FlashLoopConfig()``):
+        prelude 0..15 | core 16..31 (run T times) | coda 32..47
+    Qwen4-35B-A3B (40L, ``FlashLoopConfig.for_qwen4_35b_a3b()``):
+        prelude 0..11 | core 12..27 (run T times) | coda 28..39
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ from mlx_lm.models.activations import swiglu
 from mlx_lm.models.base import create_ssm_mask
 from mlx_lm.models.cache import ArraysCache
 
-from .qwen4_exp_mlx import GroupedRMSNorm, QSACache, Qwen4ExpMTP
+from .qwen4_exp_mlx import GroupedRMSNorm, QSACache, Qwen4ExpMTP, qwen4_outer_model_type
 
 
 def _linear_dims(mod: nn.Module) -> Tuple[int, int]:
@@ -218,6 +220,96 @@ class FlashLoopConfig:
             raise ValueError("num_passes exceeds max_passes")
         if self.max_passes < 2:
             raise ValueError("max_passes must be >= 2")
+        if self.coda_lora_layers < 0:
+            raise ValueError("coda_lora_layers must be >= 0")
+        if self.mixer_layers is not None:
+            bad = [l for l in self.mixer_layers if not (self.core_start <= l < self.core_end)]
+            if bad:
+                raise ValueError(
+                    f"mixer_layers {bad} outside core {self.core_start}..{self.core_end - 1}"
+                )
+
+    @property
+    def max_trained_passes(self) -> Optional[int]:
+        return None if self.t_max is None else int(self.t_max)
+
+    @property
+    def gate_lora_rank(self) -> int:
+        return int(self.router_lora_rank) if self.lora_moe_router else 0
+
+    def validate_for_model(
+        self,
+        num_layers: int,
+        *,
+        full_attention_interval: int = 4,
+        ple_layer_ids: Sequence[int] = (),
+        check_coda: bool = True,
+    ) -> "FlashLoopConfig":
+        """Validate this split against a concrete trunk (any depth, no hardcoded 48)."""
+        n_total = int(num_layers)
+        interval = max(1, int(full_attention_interval))
+        if self.core_start % interval or self.core_end % interval:
+            raise ValueError(
+                f"core_start/core_end must be multiples of full_attention_interval={interval}"
+            )
+        if not (0 < self.core_start < self.core_end < n_total):
+            raise ValueError(
+                f"require 0 < core_start < core_end < {n_total} "
+                f"(got {self.core_start}..{self.core_end})"
+            )
+        for pid in ple_layer_ids or ():
+            phys = int(pid) - 1
+            if phys < 0 or phys >= self.core_start:
+                raise ValueError(
+                    f"PLE layer {pid} (0-indexed {phys}) must reside strictly inside "
+                    f"prelude 0..{self.core_start - 1} so n-gram sidecar is not looped"
+                )
+        if check_coda and self.coda_lora_layers > n_total - self.core_end:
+            raise ValueError(
+                f"coda_lora_layers={self.coda_lora_layers} exceeds coda length "
+                f"{n_total - self.core_end}"
+            )
+        return self
+
+    @classmethod
+    def for_qwen4_35b_a3b(cls, **overrides) -> "FlashLoopConfig":
+        """Preset for ``Qwen4-35B-A3B`` (``qwen4_moe``, 40 layers, ``hidden_size=2048``).
+
+        Split: prelude ``0..11`` (PLE @ L1) | core ``12..27`` | coda ``28..39``.
+        ``max_trained_passes`` maps to ``t_max``; ``gate_lora_rank`` maps to the
+        MoE router LoRA (``router_lora_rank``, also applied to coda routers).
+        """
+        params: Dict[str, Any] = dict(
+            core_start=12,
+            core_end=28,
+            num_passes=2,
+            max_passes=8,
+            t_max=4,
+            entry_rank=128,
+            mixer_rank=128,
+            mixer_layers=(15, 19, 23, 27),
+            lora_rank=16,
+            lora_alpha=32.0,
+            coda_lora_rank=16,
+            coda_lora_layers=4,
+            lora_moe_router=True,
+            router_lora_rank=8,
+            coda_router_lora_rank=8,
+            delta_rms_match=True,
+            loop_cd_ref="first",
+            loop_cd_rms_mode="per_stream",
+        )
+        ov = dict(overrides)
+        if "max_trained_passes" in ov:
+            mtp_ = ov.pop("max_trained_passes")
+            ov.setdefault("t_max", None if mtp_ is None else int(mtp_))
+        if "gate_lora_rank" in ov:
+            gr = int(ov.pop("gate_lora_rank"))
+            ov.setdefault("router_lora_rank", gr)
+            ov.setdefault("coda_router_lora_rank", gr)
+            ov.setdefault("lora_moe_router", gr > 0)
+        params.update(ov)
+        return cls(**params)
 
     @property
     def max_trained_slot(self) -> Optional[int]:
@@ -228,7 +320,7 @@ class FlashLoopConfig:
         """Build ``FlashLoopConfig`` from either ``version: 3`` or ``looped-qwen4-exp-v1`` metadata."""
         raw_lc = meta.get("loop_config")
         lc = dict(raw_lc) if isinstance(raw_lc, dict) else dict(meta)
-        is_qwen4_v1 = meta.get("format") == "looped-qwen4-exp-v1"
+        is_qwen4_v1 = meta.get("format") in ("looped-qwen4-exp-v1", "looped-qwen4-moe-v1")
         if is_qwen4_v1:
             lc.setdefault("mode", "gated_workspace")
             lc.setdefault("s_hat_mode", "rms_match")
@@ -626,22 +718,14 @@ class LoopedQwen38Flash(nn.Module):
 
         n_total = len(text.layers)
         interval = getattr(self.args, "full_attention_interval", 4)
-        if cfg.core_start % interval or cfg.core_end % interval:
-            raise ValueError(
-                f"core_start/core_end must be multiples of full_attention_interval={interval}"
-            )
-        if not (0 < cfg.core_start < cfg.core_end < n_total):
-            raise ValueError(
-                f"require 0 < core_start < core_end < {n_total} (got {cfg.core_start}..{cfg.core_end})"
-            )
         ple_ids = list(getattr(self.args, "ple_layer_ids", None) or [])
-        for pid in ple_ids:
-            phys = int(pid) - 1
-            if phys < 0 or phys >= cfg.core_start:
-                raise ValueError(
-                    f"PLE layer {pid} (0-indexed {phys}) must reside strictly inside "
-                    f"prelude 0..{cfg.core_start - 1} so n-gram sidecar is not looped"
-                )
+        # ``coda_lora_layers`` is clamped to the coda length below (model dependent)
+        cfg.validate_for_model(
+            n_total,
+            full_attention_interval=interval,
+            ple_layer_ids=ple_ids,
+            check_coda=False,
+        )
         for lid in range(cfg.core_start, n_total):
             if "ple" in text.layers[lid]:
                 raise ValueError(f"Found PLE module at layer {lid} >= core_start={cfg.core_start}")
@@ -883,7 +967,7 @@ class LoopedQwen38Flash(nn.Module):
             if mod_o is not None:
                 created.append(mod_o)
 
-        # SparseMoeBlock: wrap shared_expert (dense path) + optional router gate; keep 512 experts frozen
+        # SparseMoeBlock: wrap shared_expert (dense path) + optional router gate; keep all routed experts frozen
         mlp = layer.mlp
         se = getattr(mlp, "shared_expert", None)
         if se is not None:
@@ -1014,7 +1098,8 @@ class LoopedQwen38Flash(nn.Module):
     def _contract_tap(
         self, lid: int, h_widened: mx.array, *, apply_bridge: bool = True
     ) -> mx.array:
-        """Contract 4-stream ``[B, S, 10240]`` state to ``[B, S, 2560]`` for DFlash2."""
+        """Contract ``hc_count``-stream ``[B, S, hc_count * hidden_size]`` state to
+        ``[B, S, hidden_size]`` for DFlash2."""
         tapped = self.hyper_connection_mixer(h_widened)
         if not apply_bridge:
             return tapped
@@ -1109,7 +1194,7 @@ class LoopedQwen38Flash(nn.Module):
         input_embeddings: Optional[mx.array] = None,
         capture_layers: Optional[Sequence[int]] = None,
     ) -> Tuple[mx.array, mx.array, Dict[int, mx.array]]:
-        """Run the 100%-frozen 32-layer stem (embed+tile + prelude + pass-0 core)."""
+        """Run the 100%-frozen ``core_end``-layer stem (embed+tile + prelude + pass-0 core)."""
         was_training = self.training
         if was_training:
             super().train(False)
@@ -1588,8 +1673,8 @@ class LoopedQwen38Flash(nn.Module):
             captured=captured,
             apply_bridge=apply_bridge,
         )
-        # Contract sliced rows [B, S_slice, 10240] -> [B, S_slice, 2560] for lm_head,
-        # while keeping full un-sliced widened stream ``h`` [B, S, 10240] for Qwen4ExpMTP!
+        # Contract sliced rows [B, S_slice, hc*D] -> [B, S_slice, D] for lm_head,
+        # while keeping full un-sliced widened stream ``h`` [B, S, hc*D] for Qwen4ExpMTP!
         h_sliced = h if logit_slice is None else h[:, logit_slice, :]
         if ckpt and coda_caches is None:
             mixed = checkpoint_module(self.hyper_connection_mixer)(h_sliced)
@@ -1704,7 +1789,10 @@ class LoopedQwen38Flash(nn.Module):
         mx.save_safetensors(str(path), self.trainable_state())
         meta = {
             "version": 3,
-            "arch": "qwen4_exp",
+            "arch": qwen4_outer_model_type(getattr(self.args, "model_type", None)),
+            "num_hidden_layers": len(self.layers),
+            "hidden_size": int(self.args.hidden_size),
+            "hc_count": int(getattr(self.args, "hc_count", 4)),
             "loop_config": asdict(self.cfg),
         }
         if extra:

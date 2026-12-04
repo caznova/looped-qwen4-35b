@@ -23,3 +23,4 @@ cloud/pods.txt
 cloud/sft_active_pod_id
 .env
 *.key
+.worktrees/

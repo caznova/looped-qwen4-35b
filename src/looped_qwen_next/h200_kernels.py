@@ -15,11 +15,16 @@
 4. **4-Token-Aligned First-Fit-Decreasing Sequence Packer (`pack_documents_4tok_aligned`)**:
    Pads every sub-document to a multiple of `4` tokens (`0-3` masked pad tokens) so QSA's `compress_ratio=4`
    block grid never straddles document boundaries, and builds `cu_seqlens`, `doc_ids`, and `position_ids`.
+5. **`transformers>=5.26` compatibility (`qsa_block_topk`, legacy dense-mask shims, side-cache for raw indexer keys)**:
+   `Qwen4{Exp,Moe}TextQSAIndexer` dropped `block_topk` (now `token_budget // compress_ratio`), returns int32 KV
+   indices instead of a `[B, 1, S, S]` bool mask, and `DynamicCache.update_indexer` was removed. Legacy callers that pass a
+   dense `4D` causal mask keep working through `install_qsa_legacy_mask_compat()` (installed at import time).
 """
 
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -49,6 +54,139 @@ def _apply_partial_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, u
     x_rope, x_nope = x[..., :rot_dim], x[..., rot_dim:]
     x_rope = (x_rope * cos_u) + (_rotate_half(x_rope) * sin_u)
     return torch.cat([x_rope, x_nope], dim=-1)
+
+
+# ==============================================================================
+# 0. `transformers>=5.26` compatibility helpers (QSA indexer / attention / cache)
+# ==============================================================================
+
+INDEXER_COMPAT_ENV = "LOOPED_QSA_INDEXER_COMPAT"
+_RAW_INDEXER_KEYS_ATTR = "_looped_qsa_raw_keys"
+
+
+def qsa_block_topk(indexer: nn.Module) -> int:
+    """Number of `compress_ratio`-token KV blocks each query may attend to.
+
+    `transformers<5.26` exposed `Qwen4*TextQSAIndexer.block_topk`; `transformers>=5.26` replaced it by a token
+    budget (`indexer_budget`) so `block_topk = token_budget // compress_ratio` (e.g. `2048 // 4 = 512`)."""
+    bt = getattr(indexer, "block_topk", None)
+    if bt is not None:
+        return int(bt)
+    budget = getattr(indexer, "token_budget", None)
+    if budget is None:
+        raise AttributeError(
+            f"{type(indexer).__name__} exposes neither `block_topk` nor `token_budget`; unsupported transformers version"
+        )
+    return int(budget) // int(indexer.compress_ratio)
+
+
+def indexer_raw_key_store(cache) -> Dict[int, torch.Tensor]:
+    """Per-layer raw (un-pooled) QSA indexer key history `[B, kv_len, head_dim]` attached to a `Cache`.
+
+    `transformers>=5.26` removed `DynamicCache.update_indexer` (the official indexer now stores *pooled* keys in
+    `DynamicCompressedLayer.compressed_states`). We keep the exact pre-5.26 semantics (raw keys appended per step,
+    4-token blocks pooled on the fly) through a side store so the cached path stays bit-identical to the
+    un-cached `vectorized_qsa_indexer_forward` for left-padded and packed batches alike."""
+    store = getattr(cache, _RAW_INDEXER_KEYS_ATTR, None)
+    if store is None:
+        store = {}
+        try:
+            setattr(cache, _RAW_INDEXER_KEYS_ATTR, store)
+        except Exception:  # pragma: no cover - __slots__-style caches
+            store = {}
+    return store
+
+
+def compact_indexer_raw_keys(cache, keep_idx: torch.Tensor) -> None:
+    """Select active batch rows `keep_idx` in the side-cached raw indexer keys (mirrors `Cache.reorder_cache`)."""
+    store = getattr(cache, _RAW_INDEXER_KEYS_ATTR, None)
+    if not store:
+        return
+    for lid, keys in list(store.items()):
+        if keys is not None and keys.shape[0] != int(keep_idx.numel()):
+            store[lid] = keys.index_select(0, keep_idx.to(keys.device))
+
+
+def _is_legacy_dense_mask(attention_mask: Optional[torch.Tensor]) -> bool:
+    """True for pre-5.26 style `[B, 1, S_q, S_kv]` / `[B, S, S]` bool/float masks or `[B, S]` padding masks.
+
+    `transformers>=5.26` instead feeds the indexer a 2D *int* right-aligned cumulative valid-token count mask
+    (`masking_utils.create_compression_mask`), which is never classified as legacy here."""
+    if not isinstance(attention_mask, torch.Tensor) or attention_mask.ndim < 2:
+        return False
+    return attention_mask.dtype == torch.bool or attention_mask.dtype.is_floating_point
+
+
+def legacy_mask_to_compression_mask(attention_mask: torch.Tensor) -> torch.Tensor:
+    """Convert a legacy dense mask into the `[B, S_kv + 1]` cumulative valid-token count mask of
+    `transformers>=5.26` (`create_compression_mask` semantics: `prefix[i + 1] = #valid keys <= i`).
+
+    For `4D`/`3D` masks the *last* query row is used: for a causal (+ left-padding) mask it is exactly the key
+    validity vector. Float additive masks (`0` = allowed, `finfo.min`/`-inf`/`-1e9` = blocked) are thresholded
+    relative to the row maximum so every common convention is handled."""
+    m = attention_mask
+    if m.ndim >= 3:
+        m = m.reshape(m.shape[0], -1, m.shape[-1])[:, -1, :]
+    if m.dtype == torch.bool:
+        valid = m
+    else:
+        valid = m > (m.amax(dim=-1, keepdim=True) - 1.0)
+    return F.pad(valid.long().cumsum(dim=-1), (1, 0))
+
+
+def _make_legacy_indexer_forward(orig_forward):
+    """Wrap `Qwen4*TextQSAIndexer.forward`: legacy dense mask in -> legacy `[B, 1, S, S_kv]` bool mask out.
+
+    The selection itself is computed by the *stock* `transformers>=5.26` indexer (compression mask semantics), so
+    callers comparing against `qsa_selection_to_bool_mask` still exercise HF's own reference math."""
+    from transformers.masking_utils import build_selection_mask
+
+    def forward(self, hidden_states, position_embeddings, attention_mask=None, cache=None, **kwargs):
+        if not _is_legacy_dense_mask(attention_mask):
+            return orig_forward(self, hidden_states, position_embeddings, attention_mask, cache=cache, **kwargs)
+        cm = legacy_mask_to_compression_mask(attention_mask)
+        kv_len = int(cm.shape[-1]) - 1
+        topk_idx = orig_forward(self, hidden_states, position_embeddings, cm, cache=cache, **kwargs)
+        return build_selection_mask(topk_idx, kv_len).unsqueeze(1)
+
+    forward._looped_legacy_mask_compat = True  # type: ignore[attr-defined]
+    return forward
+
+
+def _make_legacy_attention_forward(orig_forward):
+    """Wrap `Qwen4*TextAttention.forward`: translate a legacy dense mask into the compression mask expected by the
+    stock indexer. NOTE: the stock path derives the attention mask purely from the indexer selection, so extra
+    (non-causal) constraints of a legacy mask are ignored."""
+    def forward(self, hidden_states, position_embeddings, attention_mask=None, cache=None, **kwargs):
+        if not _is_legacy_dense_mask(attention_mask):
+            return orig_forward(self, hidden_states, position_embeddings, attention_mask=attention_mask, cache=cache, **kwargs)
+        cm = legacy_mask_to_compression_mask(attention_mask)
+        return orig_forward(self, hidden_states, position_embeddings, attention_mask=cm, cache=cache, **kwargs)
+
+    forward._looped_legacy_mask_compat = True  # type: ignore[attr-defined]
+    return forward
+
+
+def install_qsa_legacy_mask_compat() -> bool:
+    """Idempotently patch `Qwen4{Exp,Moe}TextQSAIndexer.forward` and `Qwen4{Exp,Moe}TextAttention.forward` so legacy
+    callers passing dense `4D` causal masks keep working on `transformers>=5.26`. Returns `True` if patched now.
+    Opt out with `LOOPED_QSA_INDEXER_COMPAT=1`."""
+    if os.environ.get(INDEXER_COMPAT_ENV, "0") == "1":
+        return False
+    from .arch import _resolve_qwen4_transformers_classes
+
+    patched = False
+    for mt in ("qwen4_exp_text", "qwen4_moe_text"):
+        arch = _resolve_qwen4_transformers_classes(mt)
+        for cls, maker in ((arch.TextQSAIndexer, _make_legacy_indexer_forward), (arch.TextAttention, _make_legacy_attention_forward)):
+            if getattr(cls.forward, "_looped_legacy_mask_compat", False):
+                continue
+            cls.forward = maker(cls.forward)
+            patched = True
+    return patched
+
+
+install_qsa_legacy_mask_compat()
 
 
 # ==============================================================================
@@ -87,7 +225,7 @@ def vectorized_qsa_indexer_forward(
     n_heads = int(indexer.index_n_heads)
     kv_heads = int(indexer.index_kv_heads)
     head_dim = int(indexer.index_head_dim)
-    block_topk = int(indexer.block_topk)
+    block_topk = qsa_block_topk(indexer)
 
     full_cos, full_sin = position_embeddings
     cur_cos, cur_sin = full_cos[:, -seq_len:, :], full_sin[:, -seq_len:, :]
@@ -101,7 +239,15 @@ def vectorized_qsa_indexer_forward(
     q = _apply_partial_rope(q, cur_cos, cur_sin, unsqueeze_dim=2)
 
     if cache is not None:
-        raw_keys = cache.update_indexer(raw_keys, indexer.layer_idx)
+        # `transformers>=5.26`: `Cache.update_indexer` is gone -> append raw keys to our per-layer side store.
+        update_indexer = getattr(cache, "update_indexer", None)
+        if update_indexer is not None:
+            raw_keys = update_indexer(raw_keys, indexer.layer_idx)
+        else:
+            store = indexer_raw_key_store(cache)
+            prev = store.get(int(indexer.layer_idx))
+            raw_keys = torch.cat([prev, raw_keys], dim=1) if prev is not None else raw_keys
+            store[int(indexer.layer_idx)] = raw_keys
 
     kv_len = raw_keys.shape[1]
     q_offset = kv_len - seq_len
@@ -814,7 +960,7 @@ class FrozenFP8GroupedMoEFn(torch.autograd.Function):
 
 
 class FP8RoutedExperts(nn.Module):
-    """Drop-in replacement for `Qwen4ExpTextExperts` supporting both FP8 `[128, 128]` and BF16/FP32 weights."""
+    """Drop-in replacement for `Qwen4{Exp,Moe}TextExperts` supporting both FP8 `[128, 128]` and BF16/FP32 weights."""
 
     def __init__(
         self,
@@ -836,14 +982,18 @@ class FP8RoutedExperts(nn.Module):
         self.act_name = act_name
 
     @classmethod
-    def from_hf_experts(cls, hf_experts: nn.Module) -> "FP8RoutedExperts":
+    def from_hf_experts(cls, hf_experts: nn.Module, act_name: Optional[str] = None) -> "FP8RoutedExperts":
         gu_s = getattr(hf_experts, "gate_up_proj_scale_inv", None)
         dn_s = getattr(hf_experts, "down_proj_scale_inv", None)
+        if act_name is None:
+            act = getattr(hf_experts, "act_fn", None)
+            act_name = getattr(act, "_act_name", None) or "silu"
         return cls(
             gate_up_proj=hf_experts.gate_up_proj.detach(),
             down_proj=hf_experts.down_proj.detach(),
             gate_up_scale_inv=gu_s.detach() if gu_s is not None else None,
             down_scale_inv=dn_s.detach() if dn_s is not None else None,
+            act_name=str(act_name),
         )
 
     def forward(

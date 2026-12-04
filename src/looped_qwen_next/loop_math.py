@@ -22,6 +22,37 @@ from torch import nn
 
 RMS_EPS = 1e-6
 
+#: `Qwen/Qwen3.8-Flash-Next-FP8` (`model_type="qwen4_exp"`, 48L, D=2560, FP8): the historical dataclass defaults.
+QWEN38_FLASH_NEXT_PRESET: Dict[str, object] = dict(
+    core_start=16, core_end=32, hc_count=4, hidden_size=2560, mixer_layers=(19, 23, 27, 31)
+)
+
+#: `OpenUncensored/Qwen4-35B-A3B-Uncensored` (`model_type="qwen4_moe"`, 40L, D=2048, `hc_count=4`, 256 experts
+#: top-8, BF16, PLE at L1 with 128 shards). Core = layers `[12, 28)`, mixers on the macro-block boundaries
+#: `L15/19/23/27`, `D=2048`-scaled LoRA, RMS-matched entry/mixer deltas, Loop-CD against the first pass.
+QWEN4_35B_A3B_PRESET: Dict[str, object] = dict(
+    core_start=12,
+    core_end=28,
+    num_passes=2,
+    max_passes=8,
+    max_trained_passes=4,
+    hc_count=4,
+    hidden_size=2048,
+    entry_rank=128,
+    mixer_rank=128,
+    mixer_layers=(15, 19, 23, 27),
+    lora_rank=16,
+    lora_alpha=32.0,
+    coda_lora_rank=16,
+    coda_lora_layers=4,
+    gate_lora_rank=8,
+    coda_gate_lora_rank=0,
+    delta_rms_match=True,
+    anchor_dropout=0.25,
+    loop_cd_ref="first",
+    loop_cd_rms_mode="per_stream",
+)
+
 
 def clamp_pass_slot(idx: int, n_slots: int, max_trained_idx: Optional[int] = None) -> int:
     """Clamp `(p_idx, rem_idx)` to trained slot bounds so `T > T_train` extrapolates safely."""
@@ -117,6 +148,22 @@ class LoopNextConfig:
         d = asdict(self)
         d["mixer_layers"] = list(self.mixer_layers)
         return d
+
+    @classmethod
+    def for_qwen4_35b_a3b(cls, **overrides) -> "LoopNextConfig":
+        """Preset for `OpenUncensored/Qwen4-35B-A3B-Uncensored` (`qwen4_moe`, 40L, D=2048, BF16): Core `[12, 28)`,
+        `num_passes=2` (`max_passes=8`, `max_trained_passes=4`), mixers at `L15/19/23/27`, `lora_rank=16`
+        (`alpha=32`), Coda LoRA on `4` layers (`rank=16`), router-gate LoRA `rank=8` (Core only), RMS-matched
+        deltas (`delta_rms_match=True`), `anchor_dropout=0.25`, Loop-CD against the first pass (`per_stream` RMS).
+        Any field can be overridden, e.g. `for_qwen4_35b_a3b(num_passes=3, grad_checkpoint=False)`.
+        """
+        return cls(**{**QWEN4_35B_A3B_PRESET, **overrides})
+
+    @classmethod
+    def for_qwen3_8_flash_next(cls, **overrides) -> "LoopNextConfig":
+        """Preset for `Qwen/Qwen3.8-Flash-Next-FP8` (`qwen4_exp`, 48L, D=2560): Core `[16, 32)`, mixers at
+        `L19/23/27/31` (identical to the dataclass defaults)."""
+        return cls(**{**QWEN38_FLASH_NEXT_PRESET, **overrides})
 
     @classmethod
     def from_dict(cls, raw: dict, **overrides) -> "LoopNextConfig":

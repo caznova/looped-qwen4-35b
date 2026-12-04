@@ -1,8 +1,10 @@
-"""SHA-256 verified Boundary-16 anchor disk store & selective `Qwen3.8-Flash-Next-FP8` shard loader.
+"""SHA-256 verified Boundary-16 anchor disk store & selective `Qwen3.8-Flash-Next-FP8` / `Qwen4-35B-A3B`
+shard loader (dual-arch: `qwen4_exp` FP8 & `qwen4_moe` BF16).
 
 Anchor disk budget:
   Each token's Boundary-16 anchor is `[4, 2560]` BF16 = `20,480` bytes (`20 KB/token`).
   `3.5M` tokens = `~71.7 GB` on local NVMe / SSD with zero sidecars or KV caches.
+  (`Qwen4-35B-A3B`: `[4, 2048]` BF16 = `16 KB/token`.)
 """
 
 from __future__ import annotations
@@ -17,6 +19,41 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import safetensors.torch as st_torch
 import torch
+
+from .arch import Qwen4Arch, arch_from_raw_config
+
+
+def _text_config_dict(raw_cfg: dict) -> dict:
+    """Text sub-config of a `config.json` (multimodal `qwen4_moe` nests it under `text_config`)."""
+    return dict(raw_cfg.get("text_config", raw_cfg))
+
+
+def _detect_fp8_experts(raw_cfg: dict, weight_map: Optional[Dict[str, str]] = None) -> bool:
+    """FP8 expert checkpoints declare `quantization_config.quant_method == "fp8"` and/or carry `*scale_inv` tensors.
+    BF16 checkpoints (`OpenUncensored/Qwen4-35B-A3B-Uncensored`) have neither."""
+    qc = raw_cfg.get("quantization_config") or _text_config_dict(raw_cfg).get("quantization_config")
+    if isinstance(qc, dict) and str(qc.get("quant_method", "")).lower() == "fp8":
+        return True
+    if weight_map and any(k.endswith("_scale_inv") for k in weight_map):
+        return True
+    return False
+
+
+def _normalize_text_config_dict(tcfg_dict: dict) -> dict:
+    """Accept legacy `"full_attention"` spellings (auto-converted to `indexed_attention` by `transformers>=5.26`)."""
+    tcfg_dict = dict(tcfg_dict)
+    if tcfg_dict.get("layer_types") is not None:
+        tcfg_dict["layer_types"] = [
+            "indexed_attention" if lt == "full_attention" else lt for lt in tcfg_dict["layer_types"]
+        ]
+    return tcfg_dict
+
+
+# Checkpoint key of a sharded PLE ngram table row-block: `model[.language_model].layers.{L}.ple.ple_embedding.
+# ngram_embedding.shard_{i}.weight` (512 shards for Flash-Next FP8, 128 for Qwen4-35B-A3B BF16).
+PLE_SHARD_KEY_RE = re.compile(
+    r"^model\.(?:language_model\.)?layers\.(\d+)\.ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight$"
+)
 
 
 @dataclass
@@ -315,13 +352,34 @@ class ShardedFP8Embedding( torch.nn.Module ):
 
 
 class SelectiveQwen4ExpCausalLM(torch.nn.Module):
-    """Lightweight text-only causal LM wrapper compatible with `LoopedQwen4Exp` (`model` + `lm_head` + `config`)."""
+    """Lightweight text-only causal LM wrapper compatible with `LoopedQwen4Exp` (`model` + `lm_head` + `config`).
+
+    Works for both `qwen4_exp` and `qwen4_moe` text models (`model.config.model_type` tells them apart).
+    `arch` / `has_fp8_experts` are attached by the loaders (`load_qwen4_causal_lm_selective`, `load_qwen4_pipeline_2gpu`)."""
+
+    arch: Optional[Qwen4Arch] = None
+    has_fp8_experts: Optional[bool] = None  # set by the loaders
 
     def __init__(self, text_model: torch.nn.Module, lm_head: Optional[torch.nn.Module], config) -> None:
         super().__init__()
         self.model = text_model
         self.lm_head = lm_head
         self.config = config
+
+    def forward(self, input_ids: torch.Tensor, **kwargs):
+        """Stock `T=1` forward: `CausalLMOutputWithPast` (`logits` + `past_key_values`) when `lm_head` is present
+        (`suffix` / `full_text` modes); `suffix`-only wrappers without `lm_head` return the text-model output."""
+        out = self.model(input_ids, **kwargs)
+        if self.lm_head is None:
+            return out
+        from transformers.modeling_outputs import CausalLMOutputWithPast
+
+        return CausalLMOutputWithPast(
+            logits=self.lm_head(out.last_hidden_state),
+            past_key_values=getattr(out, "past_key_values", None),
+            hidden_states=getattr(out, "hidden_states", None),
+            attentions=getattr(out, "attentions", None),
+        )
 
 
 def parse_pin_layers_spec(spec: Optional[str], default_all: Iterable[int]) -> set[int]:
@@ -354,19 +412,22 @@ def load_qwen4_fp8_causal_lm_selective(
     ple_device: Optional[torch.device | str] = None,
     pin_layers: Optional[str] = "all",
 ) -> SelectiveQwen4ExpCausalLM:
-    """Stream ONLY the required `Qwen/Qwen3.8-Flash-Next-FP8` shards via sequential `64 MB` `os.pread`
+    """Stream ONLY the required shards of a Qwen4 checkpoint via sequential `64 MB` `os.pread`
     + `POSIX_FADV_DONTNEED` (`0` Linux page-cache bloat inside container cgroups, `1-3s/layer` load).
+
+    Dual-arch (`transformers` classes resolved through `arch._resolve_qwen4_transformers_classes`):
+      * `Qwen/Qwen3.8-Flash-Next-FP8` (`model_type="qwen4_exp"`): FP8 `[128, 128]` block-scaled experts with
+        `weight_scale_inv` tensors + FP8 sharded PLE (`ShardedFP8Embedding`, ~51.2 GiB on `ple_device`).
+      * `OpenUncensored/Qwen4-35B-A3B-Uncensored` (`model_type="qwen4_moe"`, 40L, BF16): no
+        `quantization_config` -> `has_fp8_experts=False`; per-expert BF16 `mlp.experts.{e}.{gate,up,down}_proj.weight`
+        are fused in-memory into 3D `gate_up_proj`/`down_proj`; the 128 BF16 PLE shards
+        `layers.1.ple.ple_embedding.ngram_embedding.shard_{0..127}.weight` are concatenated on `ple_device`; the
+        `ngram_heads_offsets` / `ngram_heads_vocab_sizes` / `layer_multipliers` int64 buffers are streamed like any
+        other tensor; `model.visual.*` and `mtp.*` keys are skipped.
 
     Supports per-layer VRAM vs host-RAM expert pinning (`pin_layers="all"` on `141 GB` H200, or
     `pin_layers="16-31"` on `96 GB` `RTX PRO 6000 Blackwell` / `94 GB` `H100 NVL`).
     """
-    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
-        Qwen4ExpTextModel,
-        Qwen4ExpTextRotaryEmbedding,
-        _build_layer_multipliers,
-    )
-
     from .h200_kernels import FP8RoutedExperts
 
     model_path = Path(model_dir)
@@ -374,22 +435,19 @@ def load_qwen4_fp8_causal_lm_selective(
     ple_dev = torch.device(ple_device) if ple_device is not None else dev
 
     raw_cfg = json.loads((model_path / "config.json").read_text(encoding="utf-8"))
-    tcfg_dict = dict(raw_cfg.get("text_config", raw_cfg))
+    arch = arch_from_raw_config(raw_cfg)
+    tcfg_dict = _normalize_text_config_dict(_text_config_dict(raw_cfg))
     if mode == "prelude":
         tcfg_dict["num_hidden_layers"] = int(core_start)
         if "layer_types" in tcfg_dict:
             tcfg_dict["layer_types"] = list(tcfg_dict["layer_types"][: int(core_start)])
         if "ple_layer_ids" in tcfg_dict:
             tcfg_dict["ple_layer_ids"] = [lid for lid in tcfg_dict["ple_layer_ids"] if lid <= int(core_start)]
-    if "layer_types" in tcfg_dict and tcfg_dict["layer_types"] is not None:
-        tcfg_dict["layer_types"] = [
-            "indexed_attention" if lt == "full_attention" else lt for lt in tcfg_dict["layer_types"]
-        ]
-    text_cfg = Qwen4ExpTextConfig.from_dict(tcfg_dict)
+    text_cfg = arch.TextConfig.from_dict(tcfg_dict)
 
     # 1. Construct skeleton on `meta` (`0` bytes allocated)
     with torch.device("meta"):
-        text_model = Qwen4ExpTextModel(text_cfg)
+        text_model = arch.TextModel(text_cfg)
         lm_head = (
             None
             if mode == "prelude"
@@ -403,8 +461,9 @@ def load_qwen4_fp8_causal_lm_selective(
         for lid in range(int(core_start)):
             text_model.layers[lid] = None
 
-    # 2. Re-materialize rotary embedding buffers on `dev`
-    text_model.rotary_emb = Qwen4ExpTextRotaryEmbedding(config=text_cfg).to(dev)
+    # 2. Re-materialize rotary embedding buffers on `dev` (per-arch `Qwen4*TextRotaryEmbedding(config=text_cfg)`
+    #    derives head_dim / partial-rotary / mrope settings from the config -> nothing is hard-coded)
+    text_model.rotary_emb = arch.TextRotaryEmbedding(config=text_cfg).to(dev)
 
     # 3. Pre-allocate `FP8RoutedExperts` (`pin_layers` in VRAM, non-pinned in host RAM) and `ShardedFP8Embedding`
     num_layers = int(text_cfg.num_hidden_layers)
@@ -413,7 +472,17 @@ def load_qwen4_fp8_causal_lm_selective(
     E = int(text_cfg.num_experts)
     I = int(text_cfg.moe_intermediate_size)
     H = int(text_cfg.hidden_size)
-    has_fp8_experts = "quantization_config" in raw_cfg and raw_cfg["quantization_config"].get("quant_method") == "fp8"
+
+    # Shard index (or single `model.safetensors`); also consulted for FP8 detection (`*scale_inv` tensors)
+    idx_file = model_path / "model.safetensors.index.json"
+    if idx_file.exists():
+        weight_map: Dict[str, str] = json.loads(idx_file.read_text(encoding="utf-8"))["weight_map"]
+    else:
+        single = "model.safetensors"
+        hdr_only = SequentialSafetensorShard(model_path / single, load_data=False)
+        weight_map = {k: single for k in hdr_only.keys()}
+
+    has_fp8_experts = _detect_fp8_experts(raw_cfg, weight_map)
     exp_dtype = torch.float8_e4m3fn if has_fp8_experts else compute_dtype
 
     for lid in live_layers:
@@ -433,7 +502,7 @@ def load_qwen4_fp8_causal_lm_selective(
             ng = layer.ple.ple_embedding
             old_emb = ng.ngram_embedding
             ng.layer_multipliers = torch.nn.Buffer(
-                _build_layer_multipliers(ng.unigram_vocab_size, ng.ngram_size, ng.ple_layer_index, ng.seed).to(dev)
+                arch.build_layer_multipliers(ng.unigram_vocab_size, ng.ngram_size, ng.ple_layer_index, ng.seed).to(dev)
             )
             ng.ngram_heads_vocab_sizes = torch.nn.Buffer(torch.tensor(ng.head_vocab_sizes, dtype=torch.long, device=dev))
             ng.ngram_heads_offsets = torch.nn.Buffer(torch.tensor(ng.head_offsets, dtype=torch.long, device=dev))
@@ -447,20 +516,10 @@ def load_qwen4_fp8_causal_lm_selective(
                 )
                 ng.ngram_embedding.weight.requires_grad_(False)
 
-    # 4. Read shard index (or single `model.safetensors`) and compute PLE shard row offsets via header-only reads
-    idx_file = model_path / "model.safetensors.index.json"
-    if idx_file.exists():
-        weight_map: Dict[str, str] = json.loads(idx_file.read_text(encoding="utf-8"))["weight_map"]
-    else:
-        single = "model.safetensors"
-        hdr_only = SequentialSafetensorShard(model_path / single, load_data=False)
-        weight_map = {k: single for k in hdr_only.keys()}
-
+    # 4. Compute PLE shard row offsets via header-only reads
     needed_shards = select_fp8_shard_filenames(weight_map, mode=mode, core_start=core_start)
 
-    ple_shard_re = re.compile(
-        r"^model\.language_model\.layers\.(\d+)\.ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight$"
-    )
+    ple_shard_re = PLE_SHARD_KEY_RE
     ple_shard_rows: Dict[Tuple[int, int], Tuple[str, str, int]] = {}
     shards_with_ple: Dict[str, List[Tuple[int, int, str]]] = {}
     for k, sfile in weight_map.items():
@@ -608,6 +667,18 @@ def load_qwen4_fp8_causal_lm_selective(
         finally:
             sf.close()
 
+    # Tied-embedding checkpoints store no `lm_head.weight` -> share `embed_tokens`
+    if (
+        lm_head is not None
+        and getattr(text_cfg, "tie_word_embeddings", False)
+        and lm_head.weight.device.type == "meta"
+        and text_model.embed_tokens is not None
+        and text_model.embed_tokens.weight.device.type != "meta"
+    ):
+        lm_head.weight = torch.nn.Parameter(
+            text_model.embed_tokens.weight.to(device=dev, dtype=compute_dtype), requires_grad=False
+        )
+
     wrapper = SelectiveQwen4ExpCausalLM(text_model=text_model, lm_head=lm_head, config=text_cfg)
 
     # 6. Strict zero-meta verification so no uninitialized weight can ever slip through
@@ -619,4 +690,10 @@ def load_qwen4_fp8_causal_lm_selective(
     if meta_names:
         raise RuntimeError(f"Selective loader left {len(meta_names)} meta tensors: {meta_names[:10]}")
 
+    wrapper.arch = arch  # type: ignore[attr-defined]
+    wrapper.has_fp8_experts = bool(has_fp8_experts)  # type: ignore[attr-defined]
     return wrapper
+
+
+#: Architecture-agnostic alias of `load_qwen4_fp8_causal_lm_selective` (FP8 `qwen4_exp` OR BF16 `qwen4_moe`).
+load_qwen4_causal_lm_selective = load_qwen4_fp8_causal_lm_selective

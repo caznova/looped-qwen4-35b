@@ -54,6 +54,42 @@ _SPLITMIX_M2 = 0x94D049BB133111EB
 _PRIME_1 = 10007
 _MASK64 = (1 << 64) - 1
 
+# Every architecture tag served by this module: ``Qwen/Qwen3.8-Flash-Next``
+# (``qwen4_exp``) and ``Qwen4-35B-A3B`` (``qwen4_moe``) share the exact same
+# HC + GatedDeltaNet/QSA + MoE + PLE text trunk and native MTP head.
+QWEN4_MODEL_TYPES: Tuple[str, ...] = (
+    "qwen4_exp",
+    "qwen4_exp_text",
+    "qwen4_moe",
+    "qwen4_moe_text",
+)
+_QWEN4_OUTER_TYPE = {
+    "qwen4_exp": "qwen4_exp",
+    "qwen4_exp_text": "qwen4_exp",
+    "qwen4_moe": "qwen4_moe",
+    "qwen4_moe_text": "qwen4_moe",
+}
+
+
+def is_qwen4_model_type(model_type: Optional[str]) -> bool:
+    return str(model_type or "") in QWEN4_MODEL_TYPES
+
+
+def qwen4_outer_model_type(model_type: Optional[str]) -> str:
+    """Map ``qwen4_*_text`` -> top-level ``qwen4_*`` (defaulting to ``qwen4_exp``)."""
+    return _QWEN4_OUTER_TYPE.get(str(model_type or ""), "qwen4_exp")
+
+
+def qwen4_text_model_type(model_type: Optional[str]) -> str:
+    return qwen4_outer_model_type(model_type) + "_text"
+
+
+def _check_qwen4_model_type(model_type: Optional[str]) -> None:
+    if model_type and not is_qwen4_model_type(model_type):
+        raise ValueError(
+            f"Unsupported model_type {model_type!r}; expected one of {QWEN4_MODEL_TYPES}"
+        )
+
 ZERO_CENTERED_NORM_SUFFIXES: Tuple[str, ...] = (
     ".q_norm.weight",
     ".k_norm.weight",
@@ -164,6 +200,7 @@ class TextArgs(BaseModelArgs):
     mrope_interleaved: bool = False
 
     def __post_init__(self):
+        _check_qwen4_model_type(self.model_type)
         if self.rope_parameters:
             self.partial_rotary_factor = float(
                 self.rope_parameters.get("partial_rotary_factor", self.partial_rotary_factor)
@@ -969,22 +1006,36 @@ def resolve_ngram_sidecar(
         p = d / rel
         if p.is_file():
             return p
+    # Also discover a sidecar extracted *next to* the model dir, name-qualified so
+    # sibling packs never pick up each other's tables:
+    #   ``<parent>/<name>-ngram-table.safetensors`` / ``<parent>/<name>.ngram-table.safetensors``
+    #   ``<parent>/<name>-ngram/ngram-table.safetensors``
+    if d.name and d.parent != d:
+        for rel in (
+            f"{d.name}-ngram-table.safetensors",
+            f"{d.name}.ngram-table.safetensors",
+            f"{d.name}-ngram/ngram-table.safetensors",
+        ):
+            p = d.parent / rel
+            if p.is_file():
+                return p
     return None
 
 
 class _MmapSidecarTable:
     """Lazy numpy-memmap reader for ``ngram-table.safetensors`` / ``ngram_table.bin``."""
 
-    def __init__(self, path: Path, ple_index: int = 0):
+    def __init__(self, path: Path, ple_index: int = 0, head_dim: Optional[int] = None):
         with open(path, "rb") as f:
             hlen = struct.unpack("<Q", f.read(8))[0]
             hdr = json.loads(f.read(hlen))
         data_off = 8 + hlen
-        meta = hdr.get("__metadata__", {})
+        meta = hdr.get("__metadata__") or {}
         raw_bits = meta.get("bits", meta.get("ngram_bits", 0))
-        raw_gs = meta.get("group_size", meta.get("ngram_group_size", 32))
+        raw_gs = meta.get("group_size", meta.get("ngram_group_size", 0))
         self.bits = int(raw_bits or 0)
-        self.group_size = int(raw_gs or 32)
+        self.group_size = int(raw_gs or 0)
+        self.mode = str(meta.get("mode", meta.get("ngram_mode", "affine")) or "affine")
         self._maps: Dict[str, Tuple[np.memmap, str]] = {}
         dt_map = {"U32": np.uint32, "BF16": np.uint16, "F16": np.uint16, "F32": np.float32}
         for name in ("weight", "scales", "biases"):
@@ -1009,10 +1060,22 @@ class _MmapSidecarTable:
             self._maps[name] = (mm, info["dtype"])
         if "weight" not in self._maps:
             raise ValueError(f"Sidecar {path} missing weight tensor (keys={list(hdr)[:8]})")
-        if self.bits == 0 and "scales" in self._maps:
-            w_cols = self._maps["weight"][0].shape[-1]
-            s_cols = self._maps["scales"][0].shape[-1]
-            self.bits = (w_cols * 32) // (s_cols * self.group_size)
+        if "scales" in self._maps:
+            w_cols = int(self._maps["weight"][0].shape[-1])
+            s_cols = int(self._maps["scales"][0].shape[-1])
+            hd = int(head_dim) if head_dim else 0
+            if self.group_size == 0 and self.bits == 0 and hd > 0:
+                self.group_size = hd // s_cols
+                self.bits = (w_cols * 32) // hd
+            if self.group_size == 0:
+                if self.bits > 0:
+                    self.group_size = (w_cols * 32) // (self.bits * s_cols)
+                else:
+                    self.group_size = 32
+            if self.bits == 0:
+                self.bits = (w_cols * 32) // (s_cols * self.group_size)
+        elif self.group_size == 0:
+            self.group_size = 32
 
     def __call__(self, ids: mx.array) -> mx.array:
         flat = np.asarray(mx.stop_gradient(ids).reshape(-1), dtype=np.int64)
@@ -1033,27 +1096,83 @@ class _MmapSidecarTable:
             elif dt == "F16":
                 arr = arr.view(mx.float16)
             parts.append(arr)
-        deq = mx.dequantize(parts[0], parts[1], parts[2], group_size=self.group_size, bits=self.bits)
+        deq = mx.dequantize(
+            parts[0],
+            parts[1],
+            parts[2],
+            group_size=self.group_size,
+            bits=self.bits,
+            mode=self.mode,
+        )
         return deq.reshape(*ids.shape, -1)
 
 
 class NGramTable(nn.Module):
-    """In-memory embedding or lazy SSD-mmapped sidecar table for ``PLELayer``."""
+    """In-memory (BF16 or MLX-quantized) embedding or lazy SSD-mmapped sidecar
+    table for ``PLELayer``.
+
+    ``to_quantized`` converts the table *in place* into packed ``uint32``
+    ``weight`` + ``scales`` + ``biases`` placeholders (lazy, never materialising
+    the BF16 table), so ``nn.quantize`` + ``load_weights`` keep MLX-quantized
+    PLE tables (e.g. ``Qwen4-35B-A3B-*-MLX-6bit``) packed in RAM; rows are
+    dequantized on the fly only for the gathered n-gram ids.
+    """
 
     def __init__(self, rows: int, head_dim: int, sidecar: bool = False, ple_index: int = 0):
         super().__init__()
         self.rows = int(rows)
         self.head_dim = int(head_dim)
         self.ple_index = int(ple_index)
+        self.group_size: Optional[int] = None
+        self.bits: Optional[int] = None
+        self.mode: str = "affine"
         self._sidecar_mode = bool(sidecar)
         self._sidecar: Optional[_MmapSidecarTable] = None
         if not sidecar:
             self.weight = mx.zeros((self.rows, self.head_dim), dtype=mx.bfloat16)
 
+    @property
+    def is_quantized(self) -> bool:
+        return "scales" in self
+
+    def to_quantized(
+        self,
+        group_size: Optional[int] = 64,
+        bits: Optional[int] = 6,
+        mode: str = "affine",
+        **_unused: Any,
+    ) -> "NGramTable":
+        if self._sidecar_mode or "weight" not in self:
+            return self
+        gs = int(group_size or 64)
+        nb = int(bits or 6)
+        mode = str(mode or "affine")
+        if self.head_dim % gs:
+            raise ValueError(
+                f"NGramTable head_dim={self.head_dim} not divisible by group_size={gs}"
+            )
+        if (self.head_dim * nb) % 32:
+            raise ValueError(f"NGramTable head_dim={self.head_dim} x bits={nb} not 32-bit aligned")
+        # Lazy placeholders with exact packed shapes (filled by ``load_weights``);
+        # avoids ``mx.quantize`` on the (potentially tens of GB) zero BF16 table.
+        self.weight = mx.zeros((self.rows, self.head_dim * nb // 32), dtype=mx.uint32)
+        self.scales = mx.zeros((self.rows, self.head_dim // gs), dtype=mx.bfloat16)
+        if mode == "affine":
+            self.biases = mx.zeros((self.rows, self.head_dim // gs), dtype=mx.bfloat16)
+        else:
+            self.pop("biases", None)
+        self.group_size = gs
+        self.bits = nb
+        self.mode = mode
+        return self
+
     def attach_sidecar(self, path: Union[str, Path]) -> None:
-        self.pop("weight", None)
+        for name in ("weight", "scales", "biases"):
+            self.pop(name, None)
         self._sidecar_mode = True
-        self._sidecar = _MmapSidecarTable(Path(path), ple_index=self.ple_index)
+        self._sidecar = _MmapSidecarTable(
+            Path(path), ple_index=self.ple_index, head_dim=self.head_dim
+        )
 
     def __call__(self, ids: mx.array) -> mx.array:
         ids = mx.stop_gradient(ids)
@@ -1069,7 +1188,9 @@ class NGramTable(nn.Module):
             s = mx.take(self["scales"], ids, axis=0)
             b = mx.take(self["biases"], ids, axis=0) if "biases" in self else None
             return mx.stop_gradient(
-                mx.dequantize(w, s, b, group_size=self.group_size, bits=self.bits)
+                mx.dequantize(
+                    w, s, b, group_size=self.group_size, bits=self.bits, mode=self.mode
+                )
             )
         return mx.stop_gradient(mx.take(self.weight, ids, axis=0))
 
@@ -1391,22 +1512,45 @@ class ModelArgs(BaseModelArgs):
     model_type: str = "qwen4_exp"
     text_config: dict = field(default_factory=dict)
 
+    def __post_init__(self):
+        _check_qwen4_model_type(self.model_type)
+        self.model_type = qwen4_outer_model_type(self.model_type)
+        tc = dict(self.text_config or {})
+        tmt = tc.get("model_type")
+        _check_qwen4_model_type(tmt)
+        if not tmt or tmt == self.model_type:
+            tc["model_type"] = qwen4_text_model_type(self.model_type)
+        self.text_config = tc
+
     @classmethod
     def from_dict(cls, params: dict) -> "ModelArgs":
         if "text_config" not in params:
-            return cls(model_type=params.get("model_type", "qwen4_exp"), text_config=params)
+            return cls(
+                model_type=qwen4_outer_model_type(params.get("model_type", "qwen4_exp")),
+                text_config=dict(params),
+            )
         return super().from_dict(params)
 
 
 class Model(nn.Module):
-    """Top-level ``qwen4_exp`` wrapper matching ``mlx-lm`` / ``mtplx`` house layout."""
+    """Top-level ``qwen4_exp`` / ``qwen4_moe`` wrapper matching ``mlx-lm`` / ``mtplx`` layout."""
 
     def __init__(self, args: ModelArgs):
         super().__init__()
+        _check_qwen4_model_type(args.model_type)
         self.args = args
         self.model_type = args.model_type
         tc = dict(args.text_config)
+        tc.setdefault("model_type", qwen4_text_model_type(args.model_type))
         self.language_model = TextModel(TextArgs.from_dict(tc))
+
+    def ngram_tables(self) -> Dict[str, "NGramTable"]:
+        """Return ``{module_path: NGramTable}`` for every PLE n-gram table."""
+        return {
+            pth: mod
+            for pth, mod in self.named_modules()
+            if isinstance(mod, NGramTable)
+        }
 
     def __call__(
         self,
@@ -1494,29 +1638,58 @@ class Model(nn.Module):
         for dest, parts in stacked.items():
             out[dest] = mx.stack([parts[i] for i in range(len(parts))])
 
-        shard_keys = [k for k in out if ".ngram_embedding.shard_" in k]
-        if shard_keys:
-            shards = {}
-            for k in shard_keys:
-                idx = int(k.rsplit("shard_", 1)[1].split(".")[0])
-                shards[idx] = out.pop(k)
-            table = mx.concatenate([shards[i] for i in range(len(shards))], axis=0)
-            target_key = next(
-                (
-                    tk
-                    for tk, _ in tree_flatten(self.parameters())
-                    if tk.endswith("ple.ple_embedding.ngram_embedding.weight")
-                ),
-                None,
-            )
-            if target_key is not None:
-                want = dict(tree_flatten(self.parameters()))[target_key].shape[0]
-                if table.shape[0] < want:
-                    pad = mx.zeros((want - table.shape[0], table.shape[1]), dtype=table.dtype)
-                    table = mx.concatenate([table, pad], axis=0)
-                out[target_key] = table
-
+        self._merge_ngram_shards(out)
         return out
+
+    def _merge_ngram_shards(self, out: Dict[str, mx.array]) -> None:
+        """Merge sharded PLE n-gram tables in place.
+
+        Supports both BF16 ``...ngram_embedding.shard_{i}.weight`` and MLX-quantized
+        ``...ngram_embedding.shards.{i}.{weight,scales,biases}`` layouts. Shards are
+        concatenated in index order along ``axis=0`` (dtype preserved: ``uint32``
+        packed weights stay packed) and zero-padded to the padded vocab rows.
+        """
+        marker = ".ngram_embedding."
+        groups: Dict[Tuple[str, str], Dict[int, mx.array]] = {}
+        for k in list(out):
+            if marker not in k:
+                continue
+            prefix, rest = k.split(marker, 1)
+            parts = rest.split(".")
+            if parts[0] == "shards" and len(parts) == 3 and parts[1].isdigit():
+                idx, name = int(parts[1]), parts[2]
+            elif parts[0].startswith("shard_") and len(parts) == 2 and parts[0][6:].isdigit():
+                idx, name = int(parts[0][6:]), parts[1]
+            else:
+                continue
+            groups.setdefault((prefix, name), {})[idx] = out.pop(k)
+        if not groups:
+            return
+
+        tables = self.ngram_tables()
+        for (prefix, name), shards in groups.items():
+            missing = sorted(set(range(len(shards))) - set(shards))
+            if missing or max(shards) != len(shards) - 1:
+                raise ValueError(
+                    f"Non-contiguous n-gram shards for {prefix}{marker}{name}: "
+                    f"have {sorted(shards)[:8]}..., missing {missing[:8]}"
+                )
+            table_path = f"{prefix}{marker}".rstrip(".")
+            mod = tables.get(table_path)
+            if mod is not None and mod._sidecar_mode:
+                # Sidecar-backed table: never materialise the in-memory copy.
+                continue
+            ordered = [shards[i] for i in range(len(shards))]
+            table = ordered[0] if len(ordered) == 1 else mx.concatenate(ordered, axis=0)
+            want = int(mod.rows) if mod is not None else int(table.shape[0])
+            if table.shape[0] < want:
+                pad = mx.zeros((want - table.shape[0], *table.shape[1:]), dtype=table.dtype)
+                table = mx.concatenate([table, pad], axis=0)
+            elif table.shape[0] > want:
+                raise ValueError(
+                    f"n-gram table {table_path}.{name} has {table.shape[0]} rows > expected {want}"
+                )
+            out[f"{table_path}.{name}"] = table
 
     def post_weight_load(
         self, model_dir: Union[str, Path], cfg_dict: Optional[dict] = None
@@ -1597,6 +1770,12 @@ def load_qwen4_exp_model(
     cfg_dict = json.loads((path / "config.json").read_text(encoding="utf-8"))
     sidecar_path = resolve_ngram_sidecar(path, cfg_dict)
     cfg_for_args = copy.deepcopy(cfg_dict)
+    _check_qwen4_model_type(cfg_for_args.get("model_type"))
+    tc_args = cfg_for_args.get("text_config")
+    if isinstance(tc_args, dict):
+        # Propagate top-level norm convention hints into text_config for ``sanitize``.
+        if "qwen4_norm_convention" in cfg_for_args:
+            tc_args.setdefault("qwen4_norm_convention", cfg_for_args["qwen4_norm_convention"])
     if sidecar_path is not None:
         if isinstance(cfg_for_args.get("text_config"), dict):
             cfg_for_args["text_config"]["ngram_sidecar"] = True
@@ -1652,33 +1831,49 @@ def load_qwen4_exp_model(
         if pth.endswith(".weight") and arr.ndim >= 2:
             module_in[pth[: -len(".weight")]] = int(arr.shape[-1])
 
-    qcfg = cfg_dict.get("quantization") or {}
+    qcfg = (
+        cfg_dict.get("quantization")
+        or (cfg_for_args.get("text_config") or {}).get("quantization")
+        or {}
+    )
+    if not isinstance(qcfg, dict):
+        qcfg = {}
+    default_mode = str(qcfg.get("mode", "affine") or "affine")
     inferred_qmap: Dict[str, Any] = {}
     for mod_path, in_f in module_in.items():
-        if isinstance(qcfg.get(mod_path), dict):
-            inferred_qmap[mod_path] = qcfg[mod_path]
+        override = qcfg.get(mod_path)
+        if isinstance(override, dict):
+            spec = dict(override)
+            spec.setdefault("mode", default_mode)
+            inferred_qmap[mod_path] = spec
         elif f"{mod_path}.scales" in sanitized and f"{mod_path}.weight" in sanitized:
             w = sanitized[f"{mod_path}.weight"]
             sc = sanitized[f"{mod_path}.scales"]
-            if w.dtype == mx.uint32:
+            if w.dtype == mx.uint32 and in_f > 0 and int(sc.shape[-1]) > 0:
                 bits = int(w.shape[-1]) * 32 // in_f
                 gs = in_f // int(sc.shape[-1])
-                inferred_qmap[mod_path] = {"bits": bits, "group_size": gs}
+                spec = {"bits": bits, "group_size": gs, "mode": default_mode}
+                # Prefer exact qcfg defaults when they are consistent with tensor shapes
+                if (
+                    int(qcfg.get("bits", -1)) == bits
+                    and int(qcfg.get("group_size", -1)) == gs
+                ):
+                    spec = {"bits": int(qcfg["bits"]), "group_size": int(qcfg["group_size"]), "mode": default_mode}
+                inferred_qmap[mod_path] = spec
 
     if inferred_qmap or qcfg:
         def _qpred(pth: str, mod: nn.Module):
             if not hasattr(mod, "to_quantized"):
                 return False
             if pth in inferred_qmap:
-                return inferred_qmap[pth]
-            if pth in qcfg:
-                return qcfg[pth]
+                return dict(inferred_qmap[pth])
             return False
 
         nn.quantize(
             model,
-            group_size=int(qcfg.get("group_size", 32)),
+            group_size=int(qcfg.get("group_size", 64)),
             bits=int(qcfg.get("bits", 4)),
+            mode=default_mode,
             class_predicate=_qpred,
         )
 
@@ -1697,3 +1892,7 @@ def load_qwen4_exp_model(
 
         tok = AutoTokenizer.from_pretrained(str(path), local_files_only=True)
     return model, tok
+
+
+# Architecture-neutral alias (``qwen4_exp`` and ``qwen4_moe`` share one loader).
+load_qwen4_model = load_qwen4_exp_model

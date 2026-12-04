@@ -25,6 +25,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
+from .arch import _resolve_qwen4_transformers_classes, arch_from_config
 from .h200_kernels import FP8RoutedExperts, patched_qwen4_attention_forward
 from .loop_math import (
     FourStreamWorkspaceEntry,
@@ -122,12 +123,15 @@ def _gdn_forward_varlen_safe(
     cu_seqlens: Optional[torch.Tensor] = None,
     conv_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """GDN forward supporting exact document boundary resets (`cu_seqlens`) for packed sequences."""
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import (
-        apply_mask_to_padding_states,
-        causal_conv1d_fn,
-        torch_chunk_gated_delta_rule,
-    )
+    """GDN forward supporting exact document boundary resets (`cu_seqlens`) for packed sequences.
+
+    Kernels (`causal_conv1d_fn`, `torch_chunk_gated_delta_rule`, ...) are resolved per architecture from the layer's
+    own config so `qwen4_exp` and `qwen4_moe` both use their native `transformers` module.
+    """
+    arch = _resolve_qwen4_transformers_classes(getattr(getattr(gdn, "config", None), "model_type", None))
+    apply_mask_to_padding_states = arch.apply_mask_to_padding_states
+    causal_conv1d_fn = arch.causal_conv1d_fn
+    torch_chunk_gated_delta_rule = arch.chunk_gated_delta_rule
 
     if conv_mask is not None:
         hidden_states = apply_mask_to_padding_states(hidden_states, conv_mask)
@@ -227,7 +231,13 @@ def _gdn_forward_varlen_safe(
 
 
 class LoopedQwen4Exp(nn.Module):
-    """Recurrent-depth wrapper around `Qwen4ExpForCausalLM` (`Qwen/Qwen3.8-Flash-Next-FP8`)."""
+    """Recurrent-depth wrapper around a Qwen4 causal LM.
+
+    Natively supports BOTH `Qwen4ExpForCausalLM` (`Qwen/Qwen3.8-Flash-Next-FP8`, `model_type="qwen4_exp"`, 48L,
+    D=2560) and `Qwen4MoeForCausalLM` / `Qwen4MoeForConditionalGeneration` (`OpenUncensored/Qwen4-35B-A3B-Uncensored`,
+    `model_type="qwen4_moe"`, 40L, D=2048, BF16) - the two `transformers` implementations are structurally
+    identical, so the same loop math, LoRA sites, mixers and caches apply to both.
+    """
 
     def __init__(self, base_causal_lm: nn.Module, loop_cfg: LoopNextConfig) -> None:
         super().__init__()
@@ -970,6 +980,10 @@ class LoopedQwen4Exp(nn.Module):
     ) -> Tuple[List[dict], List[nn.Parameter], List[nn.Parameter]]:
         """Split trainable params into gates (`lr * gate_lr_mult, wd=0`), entry/cross-pass mixers (`base_lr, wd`),
         and LoRA projections (`lora_lr` with optional `sqrt(hidden / out_dim)` spectral balancing on fused QKV/Q+gate).
+
+        Group names: `"gates"` (hot `g_state_base`, `base_lr * gate_lr_mult`), `"gates_gmix"` (`g_mix_base`, `base_lr`),
+        `"gates_gamma"` (mixer `gamma`, `base_lr / sqrt(N_mixers)`), `"entry_norms"` (slow `*_pass`/`*_rem`/
+        `delta_kappa*`/norm weights, `0.4 * base_lr`), `"entry_mixers"` (`entry_*`/`mix_*`), `"lora_x{mult}"`.
         """
         import math
 
@@ -1047,7 +1061,7 @@ class LoopedQwen4Exp(nn.Module):
                     "lr": float(base_lr) * float(gate_lr_mult),
                     "base_lr": float(base_lr) * float(gate_lr_mult),
                     "weight_decay": 0.0,
-                    "group_name": "gates_state",
+                    "group_name": "gates",
                 }
             )
         if gmix_gate_params:
@@ -1139,6 +1153,7 @@ class LoopedQwen4Exp(nn.Module):
             "T_max": int(lcfg.max_trained_passes),
             "num_tensors": len(sd_v3),
             "num_parameters": int(sum(t.numel() for t in sd_v3.values())),
+            "arch": str(getattr(self.config, "model_type", "qwen4_exp_text")),
             "loop_config": {
                 "mode": "gated_workspace",
                 "core_start": int(lcfg.core_start),
@@ -1150,6 +1165,13 @@ class LoopedQwen4Exp(nn.Module):
                 "hidden_size": int(lcfg.hidden_size),
                 "entry_rank": int(lcfg.entry_rank),
                 "mixer_rank": int(lcfg.mixer_rank),
+                # Native-v1 semantics are recorded explicitly so a `from_checkpoint` round trip restores the
+                # exact mixer layout / tap source / s_hat math (legacy v3 files fall back to `core_exit` etc.).
+                "mixer_layers": [int(x) for x in lcfg.mixer_layers],
+                "mixer_source": str(lcfg.mixer_source),
+                "s_hat_mode": str(lcfg.s_hat_mode),
+                "loop_cd_rms_mode": str(lcfg.loop_cd_rms_mode),
+                "loop_cd_rms_match": bool(lcfg.loop_cd_rms_match),
                 "lora_rank": int(lcfg.lora_rank),
                 "lora_alpha": float(lcfg.lora_alpha),
                 "coda_lora_rank": int(lcfg.coda_lora_rank),
@@ -1275,6 +1297,8 @@ class LoopedQwen4Exp(nn.Module):
             raw_tensors,
             default_hc_count=int(tcfg.hc_count),
             default_hidden_size=int(tcfg.hidden_size),
+            default_core_start=12 if arch_from_config(tcfg).is_moe else 16,
+            default_core_end=28 if arch_from_config(tcfg).is_moe else 32,
             **cfg_overrides,
         )
         model = cls(base_causal_lm, lcfg)
@@ -1328,6 +1352,124 @@ def is_alesha_v3_state_dict(tensors: Dict[str, torch.Tensor]) -> bool:
     """Detect `alesha-pro/Looped-Qwen3.8-Flash-Next` (`version: 3`) safetensor key layout."""
     return any(k.startswith("core_steps.") or k.startswith("coda.") for k in tensors)
 
+# ---------------------------------------------------------------------------------------------
+# Shape-driven topology inference. Both checkpoint layouts are supported:
+#   * native v1 (`layers.{lid}.*`, `cross_pass_mixers.{lid}.*`, `[hc, hd]` norms, 0-centered norm weights)
+#   * alesha v3 (`core_steps.{i}.*`, `coda.{j}.*`, flat `[hc*hd]` norms, 1.0-centered norm weights)
+# Priority everywhere: explicit argument / `**overrides`  >  `.json` meta  >  tensor shapes  >  defaults.
+# ---------------------------------------------------------------------------------------------
+
+# Tensors whose leading dim (or numel) equals `stream_dim = hc_count * hidden_size`.
+_STREAM_TENSOR_NAMES = (
+    "workspace_entry.entry_b",  # [stream_dim, rank]
+    "workspace_entry.norm_s.weight",  # [hc, hd] (v1) | [hc * hd] (v3)
+    "workspace_entry.norm_a.weight",
+    "workspace_entry.g_state_base",
+    "workspace_entry.g_mix_base",
+)
+# LoRA `lora_a` sites whose `in_features` equals the model hidden size `D` (never `out_proj`: `[rank, H_v * d_v]`).
+_HIDDEN_PROBE_SUFFIXES = (
+    "linear_attn.in_proj_z.lora_a",
+    "linear_attn.in_proj_qkv.lora_a",
+    "linear_attn.in_proj_a.lora_a",
+    "linear_attn.in_proj_b.lora_a",
+    "self_attn.q_proj.lora_a",
+    "self_attn.k_proj.lora_a",
+    "self_attn.v_proj.lora_a",
+    "mlp.shared_expert.gate_proj.lora_a",
+    "mlp.shared_expert.up_proj.lora_a",
+    "mlp.shared_expert.down_proj.lora_a",
+    "mlp.gate.lora_proj.lora_a",
+)
+
+def _first_tensor(tensors: Dict[str, torch.Tensor], *, prefix: str = "", suffix: str = "", exclude: str = ""):
+    for k, v in tensors.items():
+        if k.startswith(prefix) and k.endswith(suffix) and (not exclude or exclude not in k):
+            return k, v
+    return None, None
+
+def _infer_stream_geometry(
+    tensors: Dict[str, torch.Tensor],
+    *,
+    default_hc_count: int = 4,
+    default_hidden_size: int = 2560,
+) -> Tuple[Optional[int], Optional[int]]:
+    """Infer `(hc_count, hidden_size)` from checkpoint shapes (`None` = not inferable).
+
+    `workspace_entry.norm_s.weight` is `[hc, hd]` in native v1 checkpoints (direct read-out). In v3 checkpoints it is
+    flat `[hc * hd]`, so `hd` is recovered from any LoRA `lora_a` on a hidden-sized input (`in_proj_z`, `q_proj`,
+    `mlp.gate`, ... all have `in_features == D`) and `hc = numel // hd`. Works for `D=2560/hc=4` (qwen4_exp)
+    and `D=2048/hc=4` (qwen4_moe) alike.
+    """
+    stream_dim: Optional[int] = None
+    for name in _STREAM_TENSOR_NAMES:
+        t = tensors.get(name)
+        if t is None or t.numel() == 0:
+            continue
+        stream_dim = int(t.shape[0]) if name.endswith("entry_b") else int(t.numel())
+        break
+
+    hd: Optional[int] = None
+    for suf in _HIDDEN_PROBE_SUFFIXES:
+        _, t = _first_tensor(tensors, suffix=suf)
+        if t is not None and t.ndim == 2 and int(t.shape[1]) > 0:
+            hd = int(t.shape[1])
+            break
+
+    nsw = tensors.get("workspace_entry.norm_s.weight")
+    if nsw is not None and nsw.ndim == 2 and int(nsw.shape[0]) > 0 and int(nsw.shape[1]) > 0:
+        return int(nsw.shape[0]), int(nsw.shape[1])
+    if hd is not None and stream_dim is not None and stream_dim % hd == 0 and stream_dim // hd > 0:
+        return stream_dim // hd, hd
+    if hd is None and stream_dim is not None and default_hc_count > 0 and stream_dim % default_hc_count == 0:
+        return int(default_hc_count), stream_dim // int(default_hc_count)
+    return None, hd
+
+def _canonical_layer_ids(tensors: Dict[str, torch.Tensor], prefix: str) -> List[int]:
+    return sorted({int(k.split(".")[1]) for k in tensors if k.startswith(prefix) and len(k.split(".")) > 2})
+
+def _infer_core_span_canonical(tensors: Dict[str, torch.Tensor]) -> Tuple[Optional[int], Optional[int], int]:
+    """Infer `(core_start, core_end, coda_lora_layers)` from NATIVE v1 keys.
+
+    Core LoRA sites carry `pass_delta` / `rem_delta` (per-pass conditioning) while Coda LoRA sites never do, so the
+    core span is `[min, max + 1)` of all layers owning such tensors; Coda LoRA layers are the remaining `layers.*`
+    ids (contiguous right after the core). Cross-pass mixers must lie inside the core and extend the span if needed.
+    Returns `(None, None, 0)` when no per-pass LoRA tensor exists (nothing better than defaults is known).
+    """
+    layer_ids = _canonical_layer_ids(tensors, "layers.")
+    mixer_ids = _canonical_layer_ids(tensors, "cross_pass_mixers.")
+    core_ids = sorted(
+        {
+            int(k.split(".")[1])
+            for k, v in tensors.items()
+            if k.startswith("layers.") and (k.endswith(".pass_delta") or k.endswith(".rem_delta")) and v.numel() > 0
+        }
+    )
+    if not core_ids:
+        return None, None, 0
+    cs, ce = min(core_ids), max(core_ids) + 1
+    coda_ids = [lid for lid in layer_ids if lid >= ce]
+    if mixer_ids:
+        cs = min([cs] + mixer_ids)
+        ce = max([ce] + [lid + 1 for lid in mixer_ids])
+    return cs, ce, (len(coda_ids) if coda_ids else 0)
+
+def _infer_v3_extents(tensors: Dict[str, torch.Tensor], core_start: int) -> Tuple[int, int, Tuple[int, ...]]:
+    """`(#core_steps, coda_lora_layers, mixer_layer_ids)` from `core_steps.{i}.*` / `coda.{j}.*` keys (v3 layout)."""
+    step_ids = [int(k.split(".")[1]) for k in tensors if k.startswith("core_steps.")]
+    coda_ids = [int(k.split(".")[1]) for k in tensors if k.startswith("coda.")]
+    n_core = (max(step_ids) + 1) if step_ids else 0
+    n_coda = (max(coda_ids) + 1) if coda_ids else 0
+    mixer_ids = tuple(
+        sorted(
+            {
+                int(core_start) + int(k.split(".")[1])
+                for k in tensors
+                if k.startswith("core_steps.") and len(k.split(".")) > 3 and k.split(".")[2] == "mixer"
+            }
+        )
+    )
+    return n_core, n_coda, mixer_ids
 
 def infer_loop_config_from_ckpt(
     meta: dict,
@@ -1335,46 +1477,60 @@ def infer_loop_config_from_ckpt(
     *,
     default_hc_count: int = 4,
     default_hidden_size: int = 2560,
+    default_core_start: Optional[int] = None,
+    default_core_end: Optional[int] = None,
     **overrides,
 ) -> LoopNextConfig:
-    """Construct `LoopNextConfig` from `.json` metadata or directly from safetensor shapes when `.json` is absent."""
+    """Construct `LoopNextConfig` from `.json` metadata or directly from safetensor shapes when `.json` is absent.
+
+    Shape-driven inference (native v1 AND alesha v3 layouts, `qwen4_exp` and `qwen4_moe` alike):
+      * `hidden_size` / `hc_count`: `workspace_entry.norm_s.weight` (`[hc, hd]` v1 | `[hc*hd]` v3 + LoRA `lora_a`
+        `in_features == D` probe), see `_infer_stream_geometry`.
+      * `core_start` / `core_end` (v1): layers owning `pass_delta`/`rem_delta` are Core, the remaining LoRA layers
+        are Coda (`_infer_core_span_canonical`); (v3): `core_start + #core_steps`, `coda_lora_layers = #coda`.
+      * `mixer_layers`: from `cross_pass_mixers.{lid}` / `core_steps.{i}.mixer.*` keys.
+      * `entry_rank` / `mixer_rank` / `max_passes` / `lora_rank` / `coda_lora_rank` / router LoRA ranks: from shapes.
+    Priority: `**overrides` > `.json` meta > shapes > (`default_*` / `LoopNextConfig`) defaults.
+    """
     eff_meta = dict(meta or {})
     lc_sub = dict(eff_meta["loop_config"]) if isinstance(eff_meta.get("loop_config"), dict) else eff_meta
-    if is_alesha_v3_state_dict(tensors):
+    hc0 = int(default_hc_count)
+    hd0 = int(default_hidden_size)
+    cs0 = int(default_core_start) if default_core_start is not None else 16
+    ce0 = int(default_core_end) if default_core_end is not None else 32
+
+    hc_g, hd_g = _infer_stream_geometry(tensors, default_hc_count=hc0, default_hidden_size=hd0)
+    if hc_g is not None:
+        lc_sub.setdefault("hc_count", hc_g)
+    if hd_g is not None:
+        lc_sub.setdefault("hidden_size", hd_g)
+
+    is_v3 = is_alesha_v3_state_dict(tensors)
+    if is_v3:
         eff_meta.setdefault("version", 3)
         lc_sub.setdefault("mode", "gated_workspace")
-        core_ids = [int(k.split(".")[1]) for k in tensors if k.startswith("core_steps.")]
-        coda_ids = [int(k.split(".")[1]) for k in tensors if k.startswith("coda.")]
-        cs = int(overrides.get("core_start", lc_sub.get("core_start", 16)))
-        ce = int(overrides.get("core_end", lc_sub.get("core_end", cs + (max(core_ids) + 1 if core_ids else 16))))
+        cs = int(overrides.get("core_start", lc_sub.get("core_start", cs0)))
+        n_core, n_coda, mixer_lids = _infer_v3_extents(tensors, cs)
+        ce = int(overrides.get("core_end", lc_sub.get("core_end", cs + (n_core if n_core else ce0 - cs0))))
         lc_sub.setdefault("core_start", cs)
         lc_sub.setdefault("core_end", ce)
-        lc_sub.setdefault("coda_lora_layers", max(coda_ids) + 1 if coda_ids else 0)
+        lc_sub.setdefault("coda_lora_layers", n_coda)
+        if mixer_lids:
+            lc_sub.setdefault("mixer_layers", mixer_lids)
         if "workspace_entry.entry_a" in tensors:
             lc_sub.setdefault("entry_rank", int(tensors["workspace_entry.entry_a"].shape[0]))
-        if "core_steps.0.mixer.mix_a" in tensors:
-            lc_sub.setdefault("mixer_rank", int(tensors["core_steps.0.mixer.mix_a"].shape[0]))
-        if "workspace_entry.g_state_pass" in tensors:
+        _, mix_a = _first_tensor(tensors, prefix="core_steps.", suffix=".mixer.mix_a")
+        if mix_a is not None:
+            lc_sub.setdefault("mixer_rank", int(mix_a.shape[0]))
+        if "workspace_entry.g_state_pass" in tensors and tensors["workspace_entry.g_state_pass"].numel() > 0:
             lc_sub.setdefault("max_passes", int(tensors["workspace_entry.g_state_pass"].shape[0]) + 1)
-        core_lora_a = next(
-            (v for k, v in tensors.items() if k.startswith("core_steps.") and k.endswith(".lora_a") and ".mlp.gate." not in k),
-            None,
-        )
+        core_lora_a = _first_tensor(tensors, prefix="core_steps.", suffix=".lora_a", exclude=".mlp.gate.")[1]
         if core_lora_a is not None:
             lc_sub.setdefault("lora_rank", int(core_lora_a.shape[0]))
-        coda_lora_a = next(
-            (v for k, v in tensors.items() if k.startswith("coda.") and k.endswith(".lora_a") and ".mlp.gate." not in k),
-            None,
-        )
+        coda_lora_a = _first_tensor(tensors, prefix="coda.", suffix=".lora_a", exclude=".mlp.gate.")[1]
         lc_sub.setdefault("coda_lora_rank", int(coda_lora_a.shape[0]) if coda_lora_a is not None else 0)
-        core_gate_a = next(
-            (v for k, v in tensors.items() if k.startswith("core_steps.") and k.endswith(".mlp.gate.lora_a")),
-            None,
-        )
-        coda_gate_a = next(
-            (v for k, v in tensors.items() if k.startswith("coda.") and k.endswith(".mlp.gate.lora_a")),
-            None,
-        )
+        core_gate_a = _first_tensor(tensors, prefix="core_steps.", suffix=".mlp.gate.lora_a")[1]
+        coda_gate_a = _first_tensor(tensors, prefix="coda.", suffix=".mlp.gate.lora_a")[1]
         if core_gate_a is not None:
             lc_sub.setdefault("router_lora_rank", int(core_gate_a.shape[0]))
             lc_sub.setdefault("lora_moe_router", True)
@@ -1382,39 +1538,98 @@ def infer_loop_config_from_ckpt(
             lc_sub.setdefault("coda_router_lora_rank", int(coda_gate_a.shape[0]))
         elif core_gate_a is not None:
             lc_sub.setdefault("coda_router_lora_rank", 0)
-    if "workspace_entry.norm_s.weight" in tensors:
-        nsw = tensors["workspace_entry.norm_s.weight"]
-        if nsw.ndim == 2:
-            lc_sub.setdefault("hc_count", int(nsw.shape[0]))
-            lc_sub.setdefault("hidden_size", int(nsw.shape[1]))
-        elif nsw.ndim == 1:
-            hc_guess = int(lc_sub.get("hc_count", default_hc_count))
-            lc_sub.setdefault("hc_count", hc_guess)
-            if hc_guess > 0 and nsw.numel() % hc_guess == 0:
-                lc_sub.setdefault("hidden_size", int(nsw.numel() // hc_guess))
-    lc_sub.setdefault("hc_count", int(default_hc_count))
-    lc_sub.setdefault("hidden_size", int(default_hidden_size))
+    else:
+        cs_g, ce_g, n_coda = _infer_core_span_canonical(tensors)
+        if cs_g is not None:
+            lc_sub.setdefault("core_start", int(overrides.get("core_start", cs_g)))
+        if ce_g is not None:
+            lc_sub.setdefault("core_end", int(overrides.get("core_end", ce_g)))
+        if n_coda:
+            lc_sub.setdefault("coda_lora_layers", n_coda)
+        mixer_lids = tuple(_canonical_layer_ids(tensors, "cross_pass_mixers."))
+        if mixer_lids:
+            lc_sub.setdefault("mixer_layers", mixer_lids)
+        if "workspace_entry.entry_a" in tensors:
+            lc_sub.setdefault("entry_rank", int(tensors["workspace_entry.entry_a"].shape[0]))
+        _, mix_a = _first_tensor(tensors, prefix="cross_pass_mixers.", suffix=".mix_a")
+        if mix_a is not None:
+            lc_sub.setdefault("mixer_rank", int(mix_a.shape[0]))
+        if "workspace_entry.g_state_pass" in tensors and tensors["workspace_entry.g_state_pass"].numel() > 0:
+            lc_sub.setdefault("max_passes", int(tensors["workspace_entry.g_state_pass"].shape[0]) + 1)
+
+        cs = int(overrides.get("core_start", lc_sub.get("core_start", cs0)))
+        ce = int(overrides.get("core_end", lc_sub.get("core_end", ce_g if ce_g is not None else ce0)))
+
+        def _is_core_key(k: str) -> bool:
+            if not k.startswith("layers."):
+                return False
+            lid = int(k.split(".")[1])
+            return cs <= lid < ce
+
+        core_lora_a = next(
+            (v for k, v in tensors.items() if _is_core_key(k) and k.endswith(".lora_a") and ".mlp.gate." not in k), None
+        )
+        if core_lora_a is not None:
+            lc_sub.setdefault("lora_rank", int(core_lora_a.shape[0]))
+        coda_lora_a = next(
+            (
+                v
+                for k, v in tensors.items()
+                if k.startswith("layers.") and not _is_core_key(k) and k.endswith(".lora_a") and ".mlp.gate." not in k
+            ),
+            None,
+        )
+        lc_sub.setdefault("coda_lora_rank", int(coda_lora_a.shape[0]) if coda_lora_a is not None else 0)
+        core_gate_a = next((v for k, v in tensors.items() if _is_core_key(k) and k.endswith(".mlp.gate.lora_proj.lora_a")), None)
+        coda_gate_a = next(
+            (v for k, v in tensors.items() if k.startswith("layers.") and not _is_core_key(k) and k.endswith(".mlp.gate.lora_proj.lora_a")),
+            None,
+        )
+        if core_gate_a is not None:
+            lc_sub.setdefault("gate_lora_rank", int(core_gate_a.shape[0]))
+        if coda_gate_a is not None:
+            lc_sub.setdefault("coda_gate_lora_rank", int(coda_gate_a.shape[0]))
+        elif core_gate_a is not None:
+            lc_sub.setdefault("coda_gate_lora_rank", 0)
+
+    lc_sub.setdefault("hc_count", hc0)
+    lc_sub.setdefault("hidden_size", hd0)
+    lc_sub.setdefault("core_start", cs0)
+    lc_sub.setdefault("core_end", ce0)
     if isinstance(eff_meta.get("loop_config"), dict):
         eff_meta["loop_config"] = lc_sub
     return LoopNextConfig.from_dict(eff_meta, **overrides)
 
-
 def convert_alesha_v3_state_dict(
     raw_tensors: Dict[str, torch.Tensor],
     *,
-    core_start: int = 16,
-    core_end: int = 32,
-    hc_count: int = 4,
-    hidden_size: int = 2560,
+    core_start: Optional[int] = None,
+    core_end: Optional[int] = None,
+    hc_count: Optional[int] = None,
+    hidden_size: Optional[int] = None,
     router_proj_subkey: str = "mlp.gate.lora_proj",
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
     """Convert `alesha-pro` `version: 3` safetensor keys & 1.0-centered RMSNorm weights into canonical
     `LoopedQwen4Exp` state_dict keys, returning `(canonical_tensors, dflash_bridge_tensors)`.
+
+    `hc_count` / `hidden_size` default to shape inference (`_infer_stream_geometry`), `core_end` defaults to
+    `core_start + #core_steps`; `core_start` itself is not recoverable from the relative `core_steps.{i}` keys and
+    defaults to `16` (qwen4_exp; pass `12` for `Qwen4-35B-A3B`).
     """
+    hc_g, hd_g = _infer_stream_geometry(
+        raw_tensors, default_hc_count=4 if hc_count is None else int(hc_count), default_hidden_size=2560 if hidden_size is None else int(hidden_size)
+    )
+    hc = int(hc_count if hc_count is not None else (hc_g if hc_g is not None else 4))
+    hd = int(hidden_size if hidden_size is not None else (hd_g if hd_g is not None else 2560))
+    cs = int(core_start) if core_start is not None else 16
+    if core_end is not None:
+        ce = int(core_end)
+    else:
+        n_core, _, _ = _infer_v3_extents(raw_tensors, cs)
+        ce = cs + (n_core if n_core else 32 - 16)
+
     out: Dict[str, torch.Tensor] = {}
     bridges: Dict[str, torch.Tensor] = {}
-    hc = int(hc_count)
-    hd = int(hidden_size)
 
     for k, t in raw_tensors.items():
         if k.startswith("dflash_bridges."):
@@ -1445,7 +1660,7 @@ def convert_alesha_v3_state_dict(
         if k.startswith("core_steps."):
             parts = k.split(".")
             step_idx = int(parts[1])
-            lid = int(core_start) + step_idx
+            lid = cs + step_idx
             kind = parts[2]
             rest = ".".join(parts[3:])
             if kind == "mixer":
@@ -1473,7 +1688,7 @@ def convert_alesha_v3_state_dict(
         if k.startswith("coda."):
             parts = k.split(".")
             coda_idx = int(parts[1])
-            lid = int(core_end) + coda_idx
+            lid = ce + coda_idx
             rest = ".".join(parts[2:])
             if rest.startswith("mlp.gate."):
                 leaf = rest[len("mlp.gate.") :]
@@ -1486,18 +1701,24 @@ def convert_alesha_v3_state_dict(
 
     return out, bridges
 
-
 def export_alesha_v3_state_dict(
     canonical_tensors: Dict[str, torch.Tensor],
     *,
-    core_start: int = 16,
-    core_end: int = 32,
+    core_start: Optional[int] = None,
+    core_end: Optional[int] = None,
     router_proj_subkey: str = "mlp.gate.lora_proj",
     dflash_bridges: Optional[Dict[str, torch.Tensor]] = None,
 ) -> Dict[str, torch.Tensor]:
     """Inverse of `convert_alesha_v3_state_dict`: convert canonical `looped-qwen4-exp-v1` keys & 0-centered
     RMSNorm weights back into `alesha-pro/Looped-Qwen3.8-Flash-Next` (`version: 3`) safetensor key layout.
+
+    `core_start` / `core_end` default to shape inference from the canonical keys (`_infer_core_span_canonical`),
+    falling back to `16..32`.
     """
+    cs_g, ce_g, _ = _infer_core_span_canonical(canonical_tensors)
+    cs = int(core_start) if core_start is not None else (cs_g if cs_g is not None else 16)
+    ce = int(core_end) if core_end is not None else (ce_g if ce_g is not None else 32)
+
     out: Dict[str, torch.Tensor] = {}
 
     for k, t in canonical_tensors.items():
@@ -1526,7 +1747,7 @@ def export_alesha_v3_state_dict(
         if k.startswith("cross_pass_mixers."):
             parts = k.split(".")
             lid = int(parts[1])
-            step_idx = lid - int(core_start)
+            step_idx = lid - cs
             rest = ".".join(parts[2:])
             pfx = f"core_steps.{step_idx}.mixer."
             if rest == "norm.weight":
@@ -1548,10 +1769,10 @@ def export_alesha_v3_state_dict(
                 rest_v3 = f"mlp.gate.{leaf}"
             else:
                 rest_v3 = rest
-            if int(core_start) <= lid < int(core_end):
-                out[f"core_steps.{lid - int(core_start)}.layer.{rest_v3}"] = tf
+            if cs <= lid < ce:
+                out[f"core_steps.{lid - cs}.layer.{rest_v3}"] = tf
             else:
-                out[f"coda.{lid - int(core_end)}.{rest_v3}"] = tf
+                out[f"coda.{lid - ce}.{rest_v3}"] = tf
             continue
 
         out[k] = tf

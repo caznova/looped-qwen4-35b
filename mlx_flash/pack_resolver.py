@@ -55,6 +55,42 @@ HF_TIERS_BY_BITS: Dict[str, Dict[str, object]] = {
     },
 }
 
+# Every architecture tag accepted by the MLX runtime (Flash-Next + Qwen4-35B-A3B).
+QWEN4_MODEL_TYPES: Tuple[str, ...] = ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text")
+
+DEFAULT_QWEN4_35B_REPO = "Chungulus/Qwen4-35B-A3B-Uncensored-MLX-6bit"
+
+# ``Qwen4-35B-A3B`` (``qwen4_moe``, 40L, hidden 2048, 256 experts / top-8) MLX packs.
+# The 6-bit pack embeds its PLE n-gram table as 128 quantized shards inside the
+# trunk safetensors (no external ``ngram_table.bin`` required).
+QWEN4_35B_TIERS: Dict[str, Dict[str, object]] = {
+    "6": {
+        "repo": DEFAULT_QWEN4_35B_REPO,
+        "model_type": "qwen4_moe",
+        "num_hidden_layers": 40,
+        "hidden_size": 2048,
+        "disk_gb": 46,
+        "active_ram_gb": 50,
+        "active_ram_gb_with_sidecar": 33,
+        "embedded_ple_shards": 128,
+        "mtp_subdir": "mtp-drafter",
+        "label": (
+            "6-bit affine MLX (gs=64, 8-bit routers) + embedded quantized PLE shards "
+            "(~46 GB disk, ~50 GB RAM in-memory or ~33 GB RAM with extracted PLE sidecar)"
+        ),
+    },
+}
+
+
+def default_qwen4_35b_repo(bits: Optional[str] = None) -> str:
+    """Return the default HF repo for ``Qwen4-35B-A3B`` (only a 6-bit pack is published)."""
+    key = str(bits).strip().lower().replace("bit", "") if bits else "6"
+    tier = QWEN4_35B_TIERS.get(key, QWEN4_35B_TIERS["6"])
+    return str(tier["repo"])
+
+
+_EMBEDDED_PLE_MARKERS = ("ngram_embedding.shards.", "ngram_embedding.shard_", "ngram_embedding.weight")
+
 _EXCLUDED_DIR_SUBSTRINGS = (
     "mtp-drafter",
     "dflash",
@@ -134,7 +170,7 @@ def is_valid_mlx_qwen_next_dir(
         return False, 0, 0.0
 
     mt = cfg.get("model_type") or (cfg.get("text_config") or {}).get("model_type")
-    if mt not in ("qwen4_exp", "qwen4_exp_text"):
+    if mt not in QWEN4_MODEL_TYPES:
         return False, 0, 0.0
 
     # Reject CUDA FP8 / ModelOpt NVFP4 checkpoints when auto-probing MLX packs
@@ -157,11 +193,13 @@ def is_valid_mlx_qwen_next_dir(
     }
     idx_path = path / "model.safetensors.index.json"
     active_bytes = 0
+    has_embedded_ple = False
     if idx_path.is_file():
         try:
             wm = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map", {})
         except Exception:
             return False, 0, 0.0
+        has_embedded_ple = any(m in k for k in wm for m in _EMBEDDED_PLE_MARKERS)
         shards = sorted(
             {
                 fn
@@ -191,8 +229,13 @@ def is_valid_mlx_qwen_next_dir(
             active_bytes += sp.stat().st_size
 
     # If pack expects an external ngram sidecar, ensure the sidecar file is present too
+    # (packs that embed PLE shards in the trunk index, e.g. Qwen4-35B-A3B MLX-6bit, need none)
     expected_sidecars = _sidecar_candidates(cfg)
-    if expected_sidecars and not any((path / rel).is_file() for rel in expected_sidecars):
+    if (
+        expected_sidecars
+        and not has_embedded_ple
+        and not any((path / rel).is_file() for rel in expected_sidecars)
+    ):
         return False, 0, 0.0
 
     bits = int((qcfg or {}).get("bits", 16))
@@ -206,6 +249,22 @@ def is_valid_mlx_qwen_next_dir(
         bits = 8
 
     return True, bits, active_bytes / 1e9
+
+
+# Architecture-neutral alias
+is_valid_mlx_qwen4_dir = is_valid_mlx_qwen_next_dir
+
+
+def has_embedded_ple_shards(path: Path) -> bool:
+    """True if the pack's index maps embedded (possibly quantized) PLE n-gram shards."""
+    idx_path = Path(path) / "model.safetensors.index.json"
+    if not idx_path.is_file():
+        return False
+    try:
+        wm = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map", {})
+    except Exception:
+        return False
+    return any(m in k for k in wm for m in _EMBEDDED_PLE_MARKERS)
 
 
 def find_local_qwen_next_base(

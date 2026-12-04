@@ -44,7 +44,14 @@ from .looped_qwen38_flash import (
     _FusedSplitLoRAWrapper,
     _linear_dims,
 )
-from .qwen4_exp_mlx import Qwen4ExpMTP, TextArgs, dequantize_fp8_weights, needs_zero_centered_norm_shift
+from .qwen4_exp_mlx import (
+    QWEN4_MODEL_TYPES,
+    Qwen4ExpMTP,
+    TextArgs,
+    dequantize_fp8_weights,
+    is_qwen4_model_type,
+    needs_zero_centered_norm_shift,
+)
 
 DFLASH2_DEFAULT_LAYERS = DFLASH2_FLASH_DEFAULT_LAYERS
 LoopedQwen38 = LoopedQwen38Flash
@@ -289,11 +296,36 @@ class Qwen38MTPHead(nn.Module):
         return wrapped
 
 
+MTP_DRAFTER_SUBDIRS: Tuple[str, ...] = ("mtp-drafter", "mtp_drafter", "mtp")
+
+
+def _resolve_mtp_drafter_dir(d: Path) -> List[Path]:
+    """Resolve all weight shards inside a native MTP drafter directory
+    (e.g. ``Qwen4-35B-A3B-*-MLX-6bit/mtp-drafter/``)."""
+    if not d.is_dir():
+        return []
+    idx_file = d / "model.safetensors.index.json"
+    if idx_file.is_file():
+        try:
+            wm = json.loads(idx_file.read_text(encoding="utf-8")).get("weight_map", {})
+            shards = sorted(set(wm.values()))
+            found = [d / fn for fn in shards if (d / fn).is_file()]
+            if found and len(found) == len(shards):
+                return found
+        except Exception:
+            pass
+    return sorted(
+        p for p in d.glob("*.safetensors") if "vision" not in p.name.lower()
+    )
+
+
 def resolve_mtp_files(
     model_dir: Optional[str | Path], explicit: Optional[str | Path] = None
 ) -> List[Path]:
     if explicit is not None:
         p = Path(explicit).expanduser()
+        if p.is_dir():
+            return _resolve_mtp_drafter_dir(p)
         return [p] if p.is_file() else []
     if model_dir is None:
         return []
@@ -312,6 +344,11 @@ def resolve_mtp_files(
     globbed = sorted(d.glob("model-mtp*.safetensors"))
     if globbed:
         return globbed
+    # Native MTP drafter subdirectory (``<model_dir>/mtp-drafter/``)
+    for sub in MTP_DRAFTER_SUBDIRS:
+        found_sub = _resolve_mtp_drafter_dir(d / sub)
+        if found_sub:
+            return found_sub
     idx_file = d / "model.safetensors.index.json"
     if idx_file.is_file():
         try:
@@ -367,6 +404,50 @@ def load_mtp_weights_into(
     return len(weights)
 
 
+def _drafter_quant_config(files: Sequence[Path]) -> Dict[str, Any]:
+    """Read ``quantization`` from a drafter dir ``config.json`` (if present)."""
+    for wf in files:
+        cfg_p = Path(wf).parent / "config.json"
+        if cfg_p.is_file():
+            try:
+                cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            q = cfg.get("quantization") or (cfg.get("text_config") or {}).get("quantization")
+            if isinstance(q, dict):
+                return q
+    return {}
+
+
+def _normalize_drafter_keys(weights: Dict[str, mx.array], mtp: nn.Module) -> Dict[str, mx.array]:
+    """Map standalone drafter layouts (``model.layers.0...``, ``language_model.model.layers.0...``,
+    ``mtp_block...``) onto canonical ``Qwen4ExpMTP`` parameter names when needed."""
+    from mlx.utils import tree_flatten as _tf
+
+    targets = {k.rsplit(".", 1)[0] for k, _ in _tf(mtp.parameters())}
+
+    def _hits(ws: Dict[str, mx.array]) -> int:
+        n = 0
+        for k in ws:
+            s = _strip_mtp_prefix(k)
+            base = (s if s is not None else k).rsplit(".", 1)[0]
+            if base in targets:
+                n += 1
+            elif ".mlp.experts." in base and base.split(".mlp.experts.", 1)[0] + ".mlp.gate" in targets:
+                n += 1
+        return n
+
+    best, best_hits = weights, _hits(weights)
+    for pfx in ("language_model.model.", "model.language_model.", "model.", "language_model.", "drafter.", "mtp_block."):
+        if not any(k.startswith(pfx) for k in weights):
+            continue
+        cand = {(k[len(pfx):] if k.startswith(pfx) else k): v for k, v in weights.items()}
+        h = _hits(cand)
+        if h > best_hits:
+            best, best_hits = cand, h
+    return best
+
+
 def load_flash_mtp_weights_into(mtp: nn.Module, weight_file: str | Path | Sequence[Path]) -> int:
     """Load `Qwen4ExpMTP` weights from standalone `mtp.safetensors` or index-shared shards."""
     from mlx.utils import tree_flatten as _tf
@@ -382,6 +463,8 @@ def load_flash_mtp_weights_into(mtp: nn.Module, weight_file: str | Path | Sequen
                     merged_raw[k] = v
         else:
             merged_raw.update(loaded)
+    merged_raw = _normalize_drafter_keys(merged_raw, mtp)
+    qcfg_mtp = _drafter_quant_config(files)
     raw = dequantize_fp8_weights(merged_raw)
     is_raw_hf = any(".mlp.experts.gate_up_proj" in k for k in raw)
     norm_conv = "delta" if is_raw_hf else None
@@ -429,6 +512,7 @@ def load_flash_mtp_weights_into(mtp: nn.Module, weight_file: str | Path | Sequen
         if pth.endswith(".weight") and arr.ndim >= 2:
             module_in[pth[: -len(".weight")]] = int(arr.shape[-1])
 
+    qmode = str(qcfg_mtp.get("mode", "affine") or "affine")
     qmap: Dict[str, dict] = {}
     for mod, in_f in module_in.items():
         w = stripped.get(f"{mod}.weight")
@@ -436,10 +520,16 @@ def load_flash_mtp_weights_into(mtp: nn.Module, weight_file: str | Path | Sequen
         if w is not None and sc is not None and w.dtype == mx.uint32:
             bits = int(w.shape[-1]) * 32 // in_f
             group = in_f // int(sc.shape[-1])
-            qmap[mod] = {"bits": bits, "group_size": group}
+            qmap[mod] = {"bits": bits, "group_size": group, "mode": qmode}
 
     if qmap:
-        nn.quantize(mtp, group_size=64, bits=8, class_predicate=lambda p, _m: qmap.get(p, False))
+        nn.quantize(
+            mtp,
+            group_size=64,
+            bits=8,
+            mode=qmode,
+            class_predicate=lambda p, _m: dict(qmap[p]) if p in qmap else False,
+        )
     mtp.load_weights(list(stripped.items()), strict=False)
     mx.eval(mtp.parameters())
     return len(stripped)
@@ -582,6 +672,35 @@ def _unwrap_flash_mtp_lora(mtp: Optional[nn.Module]) -> None:
     restore.clear()
 
 
+def _apply_drafter_config_overrides(text_args: Any, files: Sequence[Path]) -> Any:
+    """Honor MoE width overrides in a native drafter ``config.json`` (``mtp-drafter/``)."""
+    if not files:
+        return text_args
+    cfg_p = Path(files[0]).parent / "config.json"
+    if not cfg_p.is_file():
+        return text_args
+    try:
+        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    except Exception:
+        return text_args
+    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    over: Dict[str, int] = {}
+    for src, dst in (
+        ("mtp_num_experts", "mtp_num_experts"),
+        ("mtp_num_experts_per_tok", "mtp_num_experts_per_tok"),
+        ("num_experts", "mtp_num_experts"),
+        ("num_experts_per_tok", "mtp_num_experts_per_tok"),
+    ):
+        if isinstance(tc.get(src), int) and tc[src] > 0 and dst not in over:
+            over[dst] = int(tc[src])
+    if not over:
+        return text_args
+    new_args = copy.deepcopy(text_args)
+    for k, v in over.items():
+        setattr(new_args, k, v)
+    return new_args
+
+
 def attach_mtp(
     model: Any,
     mtp_weights_path: Optional[str | Path] = None,
@@ -596,7 +715,7 @@ def attach_mtp(
     raw_args = getattr(model, "args", None)
     text_cfg = getattr(raw_args, "text_config", raw_args)
     is_qwen4 = (
-        getattr(raw_args, "model_type", "") in ("qwen4_exp", "qwen4_exp_text")
+        is_qwen4_model_type(getattr(raw_args, "model_type", ""))
         or hasattr(raw_args, "hc_count")
         or (isinstance(text_cfg, dict) and "hc_count" in text_cfg)
         or hasattr(text_cfg, "hc_count")
@@ -621,6 +740,7 @@ def attach_mtp(
                 else text_cfg
             )
         )
+        text_args = _apply_drafter_config_overrides(text_args, resolved_files)
         existing = getattr(model, "mtp", None)
         if isinstance(existing, Qwen4ExpMTP) and resolved is None:
             mtp = existing
@@ -1013,9 +1133,8 @@ class DFlashTargetAdapter:
     ):
         self.model = model
         if target_layer_ids is None:
-            is_qwen4 = getattr(model.args, "model_type", "") in (
-                "qwen4_exp",
-                "qwen4_exp_text",
+            is_qwen4 = is_qwen4_model_type(
+                getattr(model.args, "model_type", "")
             ) or hasattr(model.args, "hc_count")
             if is_qwen4:
 

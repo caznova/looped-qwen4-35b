@@ -20,6 +20,7 @@ import argparse
 import json
 import math
 import random
+import sys
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -28,10 +29,22 @@ import numpy as np
 import torch
 from torch.nn.utils import clip_grad_norm_
 
-from looped_qwen_next.anchor_store import AnchorEntryMeta, BoundaryAnchorStore
-from looped_qwen_next.h200_kernels import align_up, pack_documents_4tok_aligned
-from looped_qwen_next.loop_math import LoopNextConfig, chunked_head_ce_kl_stop
-from looped_qwen_next.model import LoopedQwen4Exp
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+from looped_presets import (  # noqa: E402
+    add_preset_argument,
+    apply_preset,
+    format_mixer_layers,
+    get_preset,
+    parse_mixer_layers,
+    preset_summary_json,
+)
+from looped_qwen_next.anchor_store import AnchorEntryMeta, BoundaryAnchorStore  # noqa: E402
+from looped_qwen_next.h200_kernels import align_up, pack_documents_4tok_aligned  # noqa: E402
+from looped_qwen_next.loop_math import LoopNextConfig, chunked_head_ce_kl_stop  # noqa: E402
+from looped_qwen_next.model import LoopedQwen4Exp  # noqa: E402
 
 
 class DualCursorPackedScheduler:
@@ -323,13 +336,17 @@ def cosine_lr_mult(step: int, total_steps: int, warmup_steps: int, min_ratio: fl
     return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * prog))
 
 
-def parse_args() -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Looped Qwen3.8-Flash-Next FP8 SFT Trainer")
-    ap.add_argument("--model-path", type=str, required=True, help="Local path or HF id for Qwen3.8-Flash-Next-FP8")
-    ap.add_argument("--anchor-store", type=str, required=True, help="Boundary-16 anchor directory")
+def parse_args(argv=None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Looped Qwen4 (Flash-Next / Qwen4-35B-A3B) FP8 SFT Trainer")
+    ap.add_argument("--model-path", type=str, required=True, help="Local path or HF id of the FP8/BF16 base model")
+    ap.add_argument("--anchor-store", type=str, required=True, help="Boundary anchor directory")
     ap.add_argument("--out-dir", type=str, required=True, help="Run output & checkpoint directory")
+    add_preset_argument(ap)
     ap.add_argument("--steps", type=int, default=300, help="Optimizer steps (at 49k tok/step, 300 = 14.7M tok)")
-    ap.add_argument("--pack-len", type=int, default=24576, help="4-token-aligned packed sequence length")
+    # Preset-governed options default to None so an explicit CLI value always wins over the preset
+    # (qwen4-exp keeps the legacy Flash-Next defaults; qwen4-35b-a3b uses core 12..28 / mixers 15,19,23,27 /
+    # coda_lora_layers 4 / gate_lora_rank 8 / delta_rms_match / anchor_dropout 0.25 / pack_len 16384).
+    ap.add_argument("--pack-len", type=int, default=None, help="4-token-aligned packed sequence length (preset: 24576 / 16384)")
     ap.add_argument("--grad-accum", type=int, default=2, help="Microbatches per optimizer step")
     ap.add_argument("--lr", type=float, default=1e-4, help="Entry/cross-pass mixer base LR")
     ap.add_argument("--lora-lr", type=float, default=2.5e-5, help="Core/Coda LoRA LR (decoupled per loop_sft.py)")
@@ -342,35 +359,68 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--long-upsample-factor", type=int, default=1)
     ap.add_argument("--per-doc-ce", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--scale-lora-by-out-dim", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--stop-token-ids", type=str, default="248069,248046", help="Comma-separated </think>, <|im_end|> ids")
+    ap.add_argument("--stop-token-ids", type=str, default=None, help="Comma-separated </think>, <|im_end|> ids (preset: 248069,248046)")
     ap.add_argument("--train-passes", type=str, default="2,3", help="Pass depths sampled during SFT")
     ap.add_argument("--control-t1", action="store_true", help="Train matched T=1 control adapter")
-    ap.add_argument("--delta-rms-match", action="store_true", help="v4 RMS-matched cross-pass delta scaling + 1/sqrt(r) B-init + tanh(gm/gamma/dkappa)")
+    ap.add_argument(
+        "--delta-rms-match",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="v4 RMS-matched cross-pass delta scaling + 1/sqrt(r) B-init + tanh(gm/gamma/dkappa) (preset: off / on)",
+    )
     ap.add_argument("--freeze-lora-steps", type=int, default=0, help="v4 Phase A scaffold-only warmup: keep Core/Coda LoRAs frozen for first N steps")
-    ap.add_argument("--anchor-dropout", type=float, default=0.0, help="v4 Phase B probability of forcing full s_hat carry in WorkspaceEntry")
+    ap.add_argument("--anchor-dropout", type=float, default=None, help="v4 Phase B probability of forcing full s_hat carry in WorkspaceEntry (preset: 0.0 / 0.25)")
     ap.add_argument("--resume", type=str, default="", help="Optional full adapter safetensors checkpoint to resume from")
     ap.add_argument(
         "--warmstart-lora",
         type=str,
         default="",
-        help="Surgical v4 tune: warm-start Core + L32..39 Coda LoRAs from an existing v1/v3 checkpoint while keeping fresh v4 RMS-matched entry/mixers and dropping L40..47 readout LoRAs",
+        help="Surgical v4 tune: warm-start Core + Coda LoRAs from an existing v1/v3 checkpoint while keeping fresh v4 RMS-matched entry/mixers and dropping the readout (post-coda) LoRAs",
     )
-    ap.add_argument("--core-start", type=int, default=16)
-    ap.add_argument("--core-end", type=int, default=32)
-    ap.add_argument("--coda-lora-layers", type=int, default=8, help="Coda LoRA layers starting at core_end (8 -> L32..39, leaving L40..47 frozen)")
-    ap.add_argument("--gate-lora-rank", type=int, default=8, help="Core MoE router LoRA rank")
-    ap.add_argument("--mixer-layers", type=str, default="19,23,27,31")
+    ap.add_argument("--core-start", type=int, default=None, help="Boundary layer (preset: 16 / 12)")
+    ap.add_argument("--core-end", type=int, default=None, help="Core exit, exclusive (preset: 32 / 28)")
+    ap.add_argument("--coda-lora-layers", type=int, default=None, help="Coda LoRA layers starting at core_end (preset: 8 -> L32..39 / 4 -> L28..31); later layers stay frozen")
+    ap.add_argument("--gate-lora-rank", type=int, default=None, help="Core MoE router LoRA rank (preset: 8)")
+    ap.add_argument("--mixer-layers", type=str, default=None, help="Comma-separated cross-pass mixer layers (preset: 19,23,27,31 / 15,19,23,27)")
+    ap.add_argument(
+        "--spectral-ref-dim",
+        type=int,
+        default=None,
+        help="Reference hidden dim for sqrt(h_ref/out_dim) spectral LoRA-LR balancing (default: base model hidden_size, 2560 / 2048)",
+    )
     ap.add_argument("--eval-every", type=int, default=50)
     ap.add_argument("--abort-check-step", type=int, default=75)
     ap.add_argument("--abort-min-loop-gain", type=float, default=0.01)
     ap.add_argument("--pin-layers", type=str, default="auto", help="VRAM-pinned expert layers ('auto', 'all', or e.g. '16-31' for 96GB GPUs)")
     ap.add_argument("--run-h200-gate", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
-    return ap.parse_args()
+    args = ap.parse_args(argv)
+    preset = get_preset(args.preset)
+    apply_preset(
+        args,
+        preset,
+        mapping={
+            "pack_len": "pack_len",
+            "stop_token_ids": "stop_token_ids",
+            "delta_rms_match": "delta_rms_match",
+            "anchor_dropout": "anchor_dropout",
+            "core_start": "core_start",
+            "core_end": "core_end",
+            "coda_lora_layers": "coda_lora_layers",
+            "gate_lora_rank": "gate_lora_rank",
+            "mixer_layers": "mixer_layers",
+        },
+    )
+    args.delta_rms_match = bool(args.delta_rms_match)
+    args.stop_token_ids = format_mixer_layers(args.stop_token_ids)  # tuple -> "248069,248046"
+    args.mixer_layers = format_mixer_layers(args.mixer_layers)  # tuple -> "19,23,27,31"
+    args.preset = preset.name
+    return args
 
 
 def main() -> None:
     args = parse_args()
+    preset = get_preset(args.preset)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     random.seed(args.seed)
@@ -389,6 +439,12 @@ def main() -> None:
         # pins looped core L16..31 (40.2 GiB + 9 GiB stem = 49.2 GiB, ~45 GiB free) per CUDA_MXFP4_TRAINING_ACCELERATION.md!
         pin_spec = "all" if (device.type != "cuda" or vram_gib >= 125.0) else f"{args.core_start}-{args.core_end - 1}"
     print(f"[sft-init] device={device} vram_gib={vram_gib:.1f} pin_layers={pin_spec}", flush=True)
+    print(
+        f"[sft-init] preset={preset.name} core=[{args.core_start},{args.core_end}) mixers={args.mixer_layers} "
+        f"coda_lora_layers={args.coda_lora_layers} gate_lora_rank={args.gate_lora_rank} "
+        f"delta_rms_match={args.delta_rms_match} anchor_dropout={args.anchor_dropout} pack_len={args.pack_len}",
+        flush=True,
+    )
 
     base_lm = load_qwen4_fp8_causal_lm_selective(
         args.model_path,
@@ -399,7 +455,25 @@ def main() -> None:
         pin_layers=pin_spec,
     )
 
-    mixer_layers = tuple(int(x) for x in args.mixer_layers.split(",") if x.strip())
+    # Geometry comes from the loaded base model config (Flash-Next: D=2560/48L, Qwen4-35B-A3B: D=2048/40L), never hard-coded.
+    model_hidden = int(getattr(base_lm.config, "hidden_size", preset.hidden_size))
+    model_hc = int(getattr(base_lm.config, "hc_count", preset.hc_count))
+    model_layers = int(getattr(base_lm.config, "num_hidden_layers", preset.num_hidden_layers))
+    spectral_ref_dim = int(args.spectral_ref_dim) if args.spectral_ref_dim else model_hidden
+    if model_layers != preset.num_hidden_layers or model_hidden != preset.hidden_size:
+        print(
+            f"[sft-init] WARN: preset {preset.name} expects {preset.num_hidden_layers}L/D={preset.hidden_size} but the base "
+            f"model is {model_layers}L/D={model_hidden}; using the model config.",
+            flush=True,
+        )
+    if spectral_ref_dim != model_hidden:
+        print(
+            f"[sft-init] WARN: --spectral-ref-dim {spectral_ref_dim} != model hidden_size {model_hidden}; "
+            "parameter_groups() scales sqrt(h_ref/out_dim) with loop_cfg.hidden_size, so the model config value is used.",
+            flush=True,
+        )
+
+    mixer_layers = parse_mixer_layers(args.mixer_layers)
     pass_choices = [int(x) for x in args.train_passes.split(",") if x.strip()]
     stop_ids = tuple(int(x) for x in args.stop_token_ids.split(",") if x.strip())
 
@@ -414,13 +488,39 @@ def main() -> None:
         loop_cd_ref="first",
         delta_rms_match=bool(args.delta_rms_match),
         anchor_dropout=float(args.anchor_dropout),
+        hidden_size=model_hidden,
+        hc_count=model_hc,
+    )
+    (out_dir / "run_config.json").write_text(
+        preset_summary_json(
+            preset,
+            model_path=str(args.model_path),
+            model_num_hidden_layers=model_layers,
+            spectral_ref_dim=spectral_ref_dim,
+            loop_config={
+                "core_start": loop_cfg.core_start,
+                "core_end": loop_cfg.core_end,
+                "mixer_layers": list(loop_cfg.mixer_layers),
+                "coda_lora_layers": loop_cfg.coda_lora_layers,
+                "gate_lora_rank": loop_cfg.gate_lora_rank,
+                "delta_rms_match": loop_cfg.delta_rms_match,
+                "anchor_dropout": loop_cfg.anchor_dropout,
+                "hidden_size": loop_cfg.hidden_size,
+                "hc_count": loop_cfg.hc_count,
+            },
+            args={k: v for k, v in vars(args).items() if isinstance(v, (int, float, str, bool)) or v is None},
+        )
+        + "\n",
+        encoding="utf-8",
     )
     model = LoopedQwen4Exp(base_lm, loop_cfg)
+    frozen_from = args.core_end + args.coda_lora_layers
     if args.warmstart_lora:
         wmeta = model.load_loop_checkpoint(args.warmstart_lora, strict=False, lora_only=True)
         print(
             f"[sft-init] Surgical v4 warm-start: copied {wmeta.get('warmstart_lora_copied_tensors', 0)} "
-            f"Core/Coda LoRA tensors from {args.warmstart_lora} (entry & mixers kept fresh; L{args.core_end + args.coda_lora_layers}..47 frozen)",
+            f"Core/Coda LoRA tensors from {args.warmstart_lora} (entry & mixers kept fresh; "
+            f"L{frozen_from}..{model_layers - 1} frozen)",
             flush=True,
         )
     elif args.resume:

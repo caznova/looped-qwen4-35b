@@ -10,14 +10,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 from pathlib import Path
 
 import torch
 
-from looped_qwen_next.anchor_store import BoundaryAnchorStore
-from looped_qwen_next.loop_math import LoopNextConfig
-from looped_qwen_next.model import LoopedQwen4Exp
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+from looped_presets import add_preset_argument, apply_preset, get_preset, preset_summary_json  # noqa: E402
+from looped_qwen_next.anchor_store import BoundaryAnchorStore  # noqa: E402
+from looped_qwen_next.loop_math import LoopNextConfig  # noqa: E402
+from looped_qwen_next.model import LoopedQwen4Exp  # noqa: E402
 
 
 def compute_think_token_mask(input_ids: torch.Tensor, think_start_id: int, think_end_id: int, prompt_len: int) -> torch.Tensor:
@@ -37,20 +43,31 @@ def compute_think_token_mask(input_ids: torch.Tensor, think_start_id: int, think
     return torch.tensor(mask, dtype=torch.bool)
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Produce SHA-256 verified Boundary-16 FP8 anchors")
     ap.add_argument("--model-path", type=str, required=True)
     ap.add_argument("--rows-jsonl", type=str, required=True, help="Verified tokenized rows JSONL")
     ap.add_argument("--anchor-store", type=str, required=True)
-    ap.add_argument("--core-start", type=int, default=16)
-    ap.add_argument("--max-seq-len", type=int, default=24576)
-    ap.add_argument("--think-start-id", type=int, default=248068)
-    ap.add_argument("--think-end-id", type=int, default=248069)
-    return ap.parse_args()
+    add_preset_argument(ap)
+    # Preset-governed options default to None so an explicit CLI value always wins over the preset
+    # (qwen4-exp -> core_start 16; qwen4-35b-a3b -> core_start 12).
+    ap.add_argument("--core-start", type=int, default=None, help="Boundary layer (default: preset, 16 for Flash-Next / 12 for Qwen4-35B-A3B)")
+    ap.add_argument("--max-seq-len", type=int, default=None)
+    ap.add_argument("--think-start-id", type=int, default=None)
+    ap.add_argument("--think-end-id", type=int, default=None)
+    args = ap.parse_args(argv)
+    preset = get_preset(args.preset)
+    apply_preset(
+        args,
+        preset,
+        mapping={"core_start": "core_start", "max_seq_len": "max_seq_len", "think_start_id": "think_start_id", "think_end_id": "think_end_id"},
+    )
+    return args
 
 
 def main() -> None:
     args = parse_args()
+    preset = get_preset(getattr(args, "preset", None))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     from looped_qwen_next.anchor_store import load_qwen4_fp8_causal_lm_selective
@@ -60,6 +77,8 @@ def main() -> None:
     vram_gib = (torch.cuda.get_device_properties(device).total_memory / (1024**3)) if device.type == "cuda" else 0.0
     ple_dev = device if (device.type != "cuda" or vram_gib >= 115.0) else torch.device("cpu")
     print(f"[anchor-init] device={device} vram_gib={vram_gib:.1f} ple_device={ple_dev}", flush=True)
+    print(f"[anchor-init] preset={preset.name} core_start={args.core_start} "
+          f"(model {preset.base_model}, {preset.num_hidden_layers}L, D={preset.hidden_size})", flush=True)
 
     base_lm = load_qwen4_fp8_causal_lm_selective(
         args.model_path,
@@ -69,18 +88,51 @@ def main() -> None:
         device=device,
         ple_device=ple_dev,
     )
+    # Geometry (hidden_size, hc_count) is read from the loaded base model config so Flash-Next (D=2560) and
+    # Qwen4-35B-A3B (D=2048) both satisfy LoopedQwen4Exp's strict config check; never hard-code 2560.
+    model_hidden = int(getattr(base_lm.config, "hidden_size", preset.hidden_size))
+    model_hc = int(getattr(base_lm.config, "hc_count", preset.hc_count))
+    model_layers = int(getattr(base_lm.config, "num_hidden_layers", preset.num_hidden_layers))
+    if model_layers != preset.num_hidden_layers:
+        print(
+            f"[anchor-init] WARN: preset {preset.name} expects {preset.num_hidden_layers}L but model has {model_layers}L "
+            f"(core_start={args.core_start})",
+            flush=True,
+        )
     loop_cfg = LoopNextConfig(
         core_start=args.core_start,
         core_end=args.core_start,
         mixer_layers=(),
         coda_lora_layers=0,
         coda_lora_rank=0,
+        hidden_size=model_hidden,
+        hc_count=model_hc,
     )
     model = LoopedQwen4Exp(base_lm, loop_cfg)
     model.eval()
 
     store = BoundaryAnchorStore(args.anchor_store)
     existing = {m.row_id for m in store.entries()}
+    meta_path = Path(args.anchor_store) / "producer_config.json"
+    try:
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_path.write_text(
+            preset_summary_json(
+                preset,
+                model_path=str(args.model_path),
+                core_start=args.core_start,
+                hidden_size=model_hidden,
+                hc_count=model_hc,
+                num_hidden_layers=model_layers,
+                think_start_id=args.think_start_id,
+                think_end_id=args.think_end_id,
+                max_seq_len=args.max_seq_len,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
 
     t0 = time.perf_counter()
     total_tok = 0
