@@ -392,6 +392,7 @@ exec >> /workspace/run_out/bootstrap.log 2>&1
 echo "[$(date -u '+%FT%TZ')] Installing Python dependencies for Qwen4-35B-A3B..."
 export HF_HUB_ENABLE_HF_TRANSFER=1
 export PIP_NO_INPUT=1
+export PIP_BREAK_SYSTEM_PACKAGES=1
 python3 -m pip install --upgrade pip
 python3 -m pip install --extra-index-url https://wheels.vllm.ai/0.34.0/cu128 "vllm==0.34.0" || python3 -m pip install --extra-index-url https://wheels.vllm.ai/0.34.0/cu130 "vllm==0.34.0" || python3 -m pip install --upgrade "vllm>=0.34.0" || true
 python3 -m pip install --upgrade "transformers>=5.26.0" "safetensors>=0.4.5" "huggingface-hub>=0.26.0" "hf-transfer>=0.1.8" "pyarrow" "datasets" "accelerate>=1.2.0" "einops" "tiktoken" "xgrammar"
@@ -502,32 +503,50 @@ def cmd_watch(args: argparse.Namespace) -> None:
         r = _ssh_run(
             receipt["host"],
             int(receipt["port"]),
-            "cat /workspace/run_out/pipeline_state.json 2>/dev/null || echo '{\"status\":\"bootstrapping\"}'",
+            "pid=$(cat /workspace/run_boot.pid 2>/dev/null || echo 0); alive=0; [ \"$pid\" -gt 0 ] 2>/dev/null && kill -0 \"$pid\" 2>/dev/null && alive=1; st=$(cat /workspace/run_out/pipeline_state.json 2>/dev/null || echo '{\"status\":\"bootstrapping\"}'); printf '%s\\n__ALIVE__=%s\\n' \"$st\" \"$alive\"",
             privkey,
             kh,
             check=False,
             timeout=30,
         )
+        raw_out = r.stdout or ""
+        alive = "1"
+        if "__ALIVE__=" in raw_out:
+            st_part, alive_part = raw_out.rsplit("__ALIVE__=", 1)
+            alive = alive_part.strip()
+        else:
+            st_part = raw_out
         try:
-            st = json.loads(r.stdout.strip() or "{}")
+            st = json.loads(st_part.strip() or "{}")
         except Exception:
             st = {"status": "unknown"}
-        sig = f"{st.get('status')}:{sorted((k, v.get('status')) for k, v in (st.get('phases') or {}).items())}"
+        sig = f"{st.get('status')}:alive={alive}:{sorted((k, v.get('status')) for k, v in (st.get('phases') or {}).items())}"
         if sig != last_phase_sig:
             print(f"[watch] uptime={uptime_s/60:.1f}m est=${spent:.2f} state={sig}", flush=True)
             last_phase_sig = sig
             if any(v.get("status") == "done" for v in (st.get("phases") or {}).values()):
                 _sync_artifacts(receipt, local_out, privkey)
-        if st.get("status") in ("completed", "failed"):
+        if st.get("status") == "completed":
             digests = _sync_artifacts(receipt, local_out, privkey)
-            print(f"[watch] Final status={st.get('status')} digests={digests}", flush=True)
+            print(f"[watch] Final status=completed digests={digests}", flush=True)
             if args.auto_terminate:
                 q, v = build_terminate_mutation(pod_id)
                 gql_request(q, v, api_key)
                 print(f"[watch] Auto-terminated pod {pod_id} (est=${spent:.2f})", flush=True)
-            if st.get("status") == "failed":
-                sys.exit(1)
             break
+        if st.get("status") == "failed" or (alive == "0" and st.get("status") in ("bootstrapping", "running", "unknown")):
+            _sync_artifacts(receipt, local_out, privkey)
+            r_err = _ssh_run(
+                receipt["host"],
+                int(receipt["port"]),
+                "echo '===BOOT TAIL==='; tail -n 30 /workspace/run_out/bootstrap.log 2>/dev/null || true; echo '===PIPE TAIL==='; tail -n 30 /workspace/run_out/pipeline.log 2>/dev/null || true",
+                privkey,
+                kh,
+                check=False,
+                timeout=30,
+            )
+            print(f"[watch] Pipeline stopped/failed (status={st.get('status')}, alive={alive}, est=${spent:.2f}):\n{r_err.stdout}", flush=True)
+            sys.exit(1)
         if (time.monotonic() - t0) > args.max_hours * 3600.0:
             print(f"[watch] Hit local max-hours={args.max_hours} cap", flush=True)
             _sync_artifacts(receipt, local_out, privkey)
