@@ -349,7 +349,7 @@ def cmd_deploy(args: argparse.Namespace) -> None:
             tq, tv = build_terminate_mutation(pid)
             gql_request(tq, tv, api_key)
             continue
-        pf_ok, pf_info = _preflight_pod_cuda_and_bandwidth(h_cand, p_cand, privkey, kh_cand, min_mb_s=25.0)
+        pf_ok, pf_info = _preflight_pod_cuda_and_bandwidth(h_cand, p_cand, privkey, kh_cand, min_mb_s=10.0)
         print(f"[deploy] Candidate {pid} preflight: ok={pf_ok} {pf_info}", flush=True)
         if not pf_ok:
             print(f"[deploy] Rejecting slow/old-CUDA pod {pid}; terminating immediately...", flush=True)
@@ -450,7 +450,7 @@ echo "[$(date -u '+%FT%TZ')] Installing Python dependencies for Qwen4-35B-A3B...
 export HF_XET_HIGH_PERFORMANCE=1
 export PIP_NO_INPUT=1
 export PIP_BREAK_SYSTEM_PACKAGES=1
-CUDA_MAJ=$(nvidia-smi | sed -n 's/.*CUDA Version: \([0-9]*\)\..*/\1/p' | head -n1)
+CUDA_MAJ=$(nvidia-smi | sed -n 's/.*CUDA Version: \\([0-9]*\\)\\..*/\\1/p' | head -n1)
 echo "[$(date -u '+%FT%TZ')] Host driver CUDA major=${CUDA_MAJ:-12}"
 if [ "${CUDA_MAJ:-12}" -ge 13 ]; then
   echo "[$(date -u '+%FT%TZ')] CUDA 13+ detected -> installing vLLM 0.34.0 + transformers 5.26+"

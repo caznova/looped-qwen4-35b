@@ -783,61 +783,66 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 todo = [p for p in prompts if str(p.get("id")) not in existing_raw]
                 tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
                 if todo:
+                    new_rows = None
                     if _has_working_vllm():
-                        with VLLMServerSession(
-                            model_dir,
-                            served_name="qwen4-35b-gen",
-                            port=8000,
-                            max_model_len=16384,
-                            log_file=data_dir / "vllm_gen.log",
-                            main_log=log_path,
-                        ) as srv:
+                        try:
+                            with VLLMServerSession(
+                                model_dir,
+                                served_name="qwen4-35b-gen",
+                                port=8000,
+                                max_model_len=16384,
+                                log_file=data_dir / "vllm_gen.log",
+                                main_log=log_path,
+                            ) as srv:
 
-                            def _gen_one(item: Dict[str, Any]) -> Dict[str, Any]:
-                                effort = str(item.get("effort") or "xhigh")
-                                msgs = build_messages(item["prompt"], effort)
-                                max_tok = 2560 if effort == "direct" else 6144
-                                bucket = str(item.get("bucket") or "sup")
-                                best_rec: Optional[Dict[str, Any]] = None
-                                n_tries = 2 if bucket == "sup" else 1
-                                for attempt in range(n_tries):
-                                    temp = 0.6 if attempt == 0 else 0.85
-                                    try:
-                                        res = _query_chat_completion(
-                                            srv.base_url,
-                                            srv.served_name,
-                                            msgs,
-                                            effort=effort,
-                                            temperature=temp,
-                                            max_tokens=max_tok,
-                                        )
-                                        passed, info = _grade_candidate(item, res["answer"])
-                                    except Exception as exc:
-                                        res = {"reasoning": None, "answer": "", "completion_tokens": 0}
-                                        passed, info = False, {"error": str(exc)}
-                                    rec = {
-                                        "row_id": str(item["id"]),
-                                        "id": str(item["id"]),
-                                        "prompt": item["prompt"],
-                                        "messages": [{"role": "user", "content": item["prompt"]}],
-                                        "effort": effort,
-                                        "bucket": bucket,
-                                        "task": item.get("suite", item.get("verify_type", "")),
-                                        "reasoning": res.get("reasoning"),
-                                        "answer": res.get("answer", ""),
-                                        "passed": bool(passed),
-                                        "grade_info": info,
-                                        "completion_tokens": int(res.get("completion_tokens", 0)),
-                                    }
-                                    best_rec = rec
-                                    if passed:
-                                        break
-                                assert best_rec is not None
-                                return best_rec
+                                def _gen_one(item: Dict[str, Any]) -> Dict[str, Any]:
+                                    effort = str(item.get("effort") or "xhigh")
+                                    msgs = build_messages(item["prompt"], effort)
+                                    max_tok = 2560 if effort == "direct" else 6144
+                                    bucket = str(item.get("bucket") or "sup")
+                                    best_rec: Optional[Dict[str, Any]] = None
+                                    n_tries = 2 if bucket == "sup" else 1
+                                    for attempt in range(n_tries):
+                                        temp = 0.6 if attempt == 0 else 0.85
+                                        try:
+                                            res = _query_chat_completion(
+                                                srv.base_url,
+                                                srv.served_name,
+                                                msgs,
+                                                effort=effort,
+                                                temperature=temp,
+                                                max_tokens=max_tok,
+                                            )
+                                            passed, info = _grade_candidate(item, res["answer"])
+                                        except Exception as exc:
+                                            res = {"reasoning": None, "answer": "", "completion_tokens": 0}
+                                            passed, info = False, {"error": str(exc)}
+                                        rec = {
+                                            "row_id": str(item["id"]),
+                                            "id": str(item["id"]),
+                                            "prompt": item["prompt"],
+                                            "messages": [{"role": "user", "content": item["prompt"]}],
+                                            "effort": effort,
+                                            "bucket": bucket,
+                                            "task": item.get("suite", item.get("verify_type", "")),
+                                            "reasoning": res.get("reasoning"),
+                                            "answer": res.get("answer", ""),
+                                            "passed": bool(passed),
+                                            "grade_info": info,
+                                            "completion_tokens": int(res.get("completion_tokens", 0)),
+                                        }
+                                        best_rec = rec
+                                        if passed:
+                                            break
+                                    assert best_rec is not None
+                                    return best_rec
 
-                            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
-                                new_rows = list(pool.map(_gen_one, todo))
-                    else:
+                                with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+                                    new_rows = list(pool.map(_gen_one, todo))
+                        except Exception as exc:
+                            _log(f"[Phase 1] vLLM unavailable/failed ({exc}); falling back to native PyTorch BatchedLoopedKVGenerator!", log_path)
+                            new_rows = None
+                    if new_rows is None:
                         new_rows = _generate_on_policy_pytorch(model_dir, tok, todo, batch_size=20, log_path=log_path)
                     for r in new_rows:
                         existing_raw[r["row_id"]] = r
@@ -1085,6 +1090,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 }
                 cand_ckpt = state["artifacts"].get("best_rlvr_ckpt") or state["artifacts"]["best_sft_ckpt"]
                 ctrl_ckpt = state["artifacts"].get("best_ctrl_ckpt")
+                vllm_eval_ok = False
                 if _has_working_vllm():
                     arms: List[Tuple[str, Dict[str, str]]] = [
                         ("arm1_stock_t1", {}),
@@ -1134,8 +1140,8 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                         "control_ckpt": str(ctrl_ckpt) if ctrl_ckpt else None,
                         "arms": {},
                     }
-                    for arm_name, env_overrides in arms:
-                        try:
+                    try:
+                        for arm_name, env_overrides in arms:
                             scorecard["arms"][arm_name] = _eval_arm_via_vllm(
                                 arm_name,
                                 model_dir,
@@ -1144,11 +1150,11 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                                 out_dir=eval_dir,
                                 log_path=log_path,
                             )
-                        except Exception as exc:
-                            _log(f"[eval:{arm_name}] ERROR: {exc}", log_path)
-                            scorecard["arms"][arm_name] = {"arm": arm_name, "error": str(exc)}
-                        scorecard_path.write_text(json.dumps(scorecard, indent=2) + "\n", encoding="utf-8")
-                else:
+                            scorecard_path.write_text(json.dumps(scorecard, indent=2) + "\n", encoding="utf-8")
+                        vllm_eval_ok = True
+                    except Exception as exc:
+                        _log(f"[Phase 6] vLLM eval failed ({exc}); falling back to native PyTorch BatchedLoopedKVGenerator!", log_path)
+                if not vllm_eval_ok:
                     scorecard = _eval_all_arms_pytorch(
                         model_dir,
                         eval_sets,
