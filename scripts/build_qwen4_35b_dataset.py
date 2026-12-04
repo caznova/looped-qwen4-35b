@@ -41,6 +41,8 @@ def is_refusal(text):
 
 def tokenize_row(row, tokenizer):
     effort = row.get('effort', 'xhigh' if row.get('reasoning') else 'direct')
+    if effort == 'medium':
+        effort = 'high'
     messages = row.get('messages') or [{'role': 'user', 'content': prompt_text(row)}]
     messages = [m for m in messages if m.get('role') != 'assistant']
     kwargs = {'enable_thinking': effort != 'direct'}

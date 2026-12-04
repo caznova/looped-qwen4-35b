@@ -241,6 +241,17 @@ class VLLMServerSession:
         self.proc = None
 
 
+def _norm_qwen4_effort(effort: str) -> str:
+    e = str(effort or "xhigh").strip().lower()
+    if e in ("direct", "off", "none"):
+        return "direct"
+    if e == "medium":
+        return "high"
+    if e in ("xhigh", "high", "low"):
+        return e
+    return "xhigh"
+
+
 def _query_chat_completion(
     base_url: str,
     model_name: str,
@@ -250,9 +261,53 @@ def _query_chat_completion(
     temperature: float,
     max_tokens: int,
     timeout_s: float = 300.0,
+    prompt_ids: Optional[List[int]] = None,
 ) -> Dict[str, Any]:
-    is_direct = effort == "direct"
-    payload: Dict[str, Any] = {
+    eff = _norm_qwen4_effort(effort)
+    is_direct = eff == "direct"
+    if prompt_ids is not None:
+        payload: Dict[str, Any] = {
+            "model": model_name,
+            "prompt": list(prompt_ids),
+            "temperature": temperature,
+            "top_p": 0.8 if is_direct else 0.95,
+            "top_k": 20,
+            "max_tokens": max_tokens,
+            "stop_token_ids": [248046, 248044],
+            "skip_special_tokens": False,
+        }
+        req = urllib.request.Request(
+            f"{base_url.rstrip('/')}/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        choice = data["choices"][0]
+        raw_text = str(choice.get("text") or "")
+        for stop_tok in ("<|im_end|>", "<|endoftext|>"):
+            if stop_tok in raw_text:
+                raw_text = raw_text.split(stop_tok, 1)[0]
+        reasoning: Optional[str] = None
+        content = raw_text
+        if not is_direct:
+            if "</think>" in raw_text:
+                th, ans = raw_text.split("</think>", 1)
+                reasoning = th.removeprefix("<think>").strip()
+                content = ans.strip()
+            else:
+                reasoning = None
+                content = raw_text.removeprefix("<think>").strip()
+        usage = data.get("usage") or {}
+        return {
+            "reasoning": reasoning if (reasoning is not None and not is_direct) else None,
+            "answer": content.strip(),
+            "finish_reason": choice.get("finish_reason"),
+            "completion_tokens": int(usage.get("completion_tokens") or 0),
+            "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+        }
+
+    payload = {
         "model": model_name,
         "messages": messages,
         "temperature": temperature,
@@ -260,8 +315,8 @@ def _query_chat_completion(
         "max_tokens": max_tokens,
         "chat_template_kwargs": {"enable_thinking": not is_direct},
     }
-    if not is_direct and effort in ("xhigh", "medium", "low"):
-        payload["chat_template_kwargs"]["reasoning_effort"] = effort
+    if not is_direct:
+        payload["chat_template_kwargs"]["reasoning_effort"] = eff
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
@@ -370,13 +425,12 @@ def _decode_generated_text(tok: Any, token_ids: Sequence[int], effort: str) -> T
 
 
 def _render_prompt_ids(tok: Any, item: Dict[str, Any], effort: str) -> List[int]:
-    from studio_qwen4_runner import build_messages
-
-    is_direct = effort == "direct"
-    msgs = build_messages(item["prompt"], effort)
+    eff = _norm_qwen4_effort(effort)
+    is_direct = eff == "direct"
+    msgs = [{"role": "user", "content": item["prompt"]}]
     tmpl_kw: Dict[str, Any] = {"enable_thinking": not is_direct}
-    if not is_direct and effort in ("xhigh", "medium", "low"):
-        tmpl_kw["reasoning_effort"] = effort
+    if not is_direct:
+        tmpl_kw["reasoning_effort"] = eff
     prompt_text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, **tmpl_kw)
     return list(tok.encode(prompt_text, add_special_tokens=False))
 
@@ -641,8 +695,9 @@ def _eval_arm_via_vllm(
 ) -> Dict[str, Any]:
     arm_dir = out_dir / arm_name
     arm_dir.mkdir(parents=True, exist_ok=True)
-    from studio_qwen4_runner import build_messages
+    from transformers import AutoTokenizer
 
+    tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
     summary: Dict[str, Any] = {"arm": arm_name, "env": extra_env, "suites": {}}
     with VLLMServerSession(
         model_dir,
@@ -654,11 +709,16 @@ def _eval_arm_via_vllm(
         main_log=log_path,
     ) as srv:
         for suite_name, items in eval_sets.items():
-            records: List[Dict[str, Any]] = []
+            prepared: List[Tuple[Dict[str, Any], str, List[int]]] = []
+            for it in items:
+                eff = _norm_qwen4_effort(
+                    str(it.get("effort") or ("direct" if it.get("verify_type") in ("humaneval_plus", "refusal_check") else "xhigh"))
+                )
+                prepared.append((it, eff, _render_prompt_ids(tok, it, eff)))
 
-            def _run_one(it: Dict[str, Any]) -> Dict[str, Any]:
-                effort = str(it.get("effort") or ("direct" if it.get("verify_type") in ("humaneval_plus", "refusal_check") else "xhigh"))
-                msgs = build_messages(it["prompt"], effort)
+            def _run_one(entry: Tuple[Dict[str, Any], str, List[int]]) -> Dict[str, Any]:
+                it, effort, pids = entry
+                msgs = [{"role": "user", "content": it["prompt"]}]
                 max_tok = 2048 if effort == "direct" else 8192
                 t0 = time.monotonic()
                 try:
@@ -670,6 +730,7 @@ def _eval_arm_via_vllm(
                         temperature=0.0,
                         max_tokens=max_tok,
                         timeout_s=360.0,
+                        prompt_ids=pids,
                     )
                     ok, info = _grade_candidate(it, res["answer"])
                     err = None
@@ -689,8 +750,8 @@ def _eval_arm_via_vllm(
                     "answer_preview": (res.get("answer") or "")[:400],
                 }
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
-                records = list(pool.map(_run_one, items))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
+                records = list(pool.map(_run_one, prepared))
 
             _write_jsonl(arm_dir / f"{suite_name}.jsonl", records)
             n = len(records)
@@ -805,9 +866,20 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                                 main_log=log_path,
                             ) as srv:
 
-                                def _gen_one(item: Dict[str, Any]) -> Dict[str, Any]:
-                                    effort = str(item.get("effort") or "xhigh")
-                                    msgs = build_messages(item["prompt"], effort)
+                                import threading
+
+                                prepared_todo: List[Tuple[Dict[str, Any], str, List[int]]] = []
+                                for item in todo:
+                                    eff = _norm_qwen4_effort(str(item.get("effort") or "xhigh"))
+                                    prepared_todo.append((item, eff, _render_prompt_ids(tok, item, eff)))
+
+                                done_lock = threading.Lock()
+                                counters = {"done": 0, "passed": 0, "err": 0, "tok": 0}
+                                t_gen0 = time.monotonic()
+
+                                def _gen_one(entry: Tuple[Dict[str, Any], str, List[int]]) -> Dict[str, Any]:
+                                    item, effort, pids = entry
+                                    msgs = [{"role": "user", "content": item["prompt"]}]
                                     max_tok = 2560 if effort == "direct" else 6144
                                     bucket = str(item.get("bucket") or "sup")
                                     best_rec: Optional[Dict[str, Any]] = None
@@ -822,6 +894,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                                                 effort=effort,
                                                 temperature=temp,
                                                 max_tokens=max_tok,
+                                                prompt_ids=pids,
                                             )
                                             passed, info = _grade_candidate(item, res["answer"])
                                         except Exception as exc:
@@ -831,7 +904,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                                             "row_id": str(item["id"]),
                                             "id": str(item["id"]),
                                             "prompt": item["prompt"],
-                                            "messages": [{"role": "user", "content": item["prompt"]}],
+                                            "messages": msgs,
                                             "effort": effort,
                                             "bucket": bucket,
                                             "task": item.get("suite", item.get("verify_type", "")),
@@ -845,10 +918,29 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                                         if passed:
                                             break
                                     assert best_rec is not None
+                                    with done_lock:
+                                        counters["done"] += 1
+                                        counters["passed"] += int(bool(best_rec["passed"]))
+                                        counters["err"] += int("error" in (best_rec.get("grade_info") or {}))
+                                        counters["tok"] += int(best_rec.get("completion_tokens") or 0)
+                                        if counters["done"] % 32 == 0 or counters["done"] == len(prepared_todo):
+                                            dt = max(1e-3, time.monotonic() - t_gen0)
+                                            _log(
+                                                f"[Phase 1] vLLM {counters['done']}/{len(prepared_todo)} done "
+                                                f"(passed={counters['passed']}, err={counters['err']}, "
+                                                f"tok/s={counters['tok']/dt:.1f})",
+                                                log_path,
+                                            )
                                     return best_rec
 
-                                with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
-                                    new_rows = list(pool.map(_gen_one, todo))
+                                with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
+                                    new_rows = list(pool.map(_gen_one, prepared_todo))
+                                n_nonempty = sum(1 for r in new_rows if int(r.get("completion_tokens") or 0) > 0)
+                                if n_nonempty < max(1, len(new_rows) // 2):
+                                    sample_errs = [r.get("grade_info") for r in new_rows[:3]]
+                                    raise RuntimeError(
+                                        f"vLLM returned too few valid completions ({n_nonempty}/{len(new_rows)}); samples={sample_errs}"
+                                    )
                         except Exception as exc:
                             _log(f"[Phase 1] vLLM unavailable/failed ({exc}); falling back to native PyTorch BatchedLoopedKVGenerator!", log_path)
                             new_rows = None
