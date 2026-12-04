@@ -23,6 +23,15 @@ from typing import Dict, Optional, Tuple
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+from looped_presets import (  # noqa: E402
+    PRESET_QWEN4_EXP,
+    PRESET_NAMES,
+    add_preset_argument,
+    resolve_mlx_serving_args,
+)
 
 from mlx_flash.pack_resolver import (
     ADAPTER_VARIANTS,
@@ -284,11 +293,26 @@ def _build_modes(passes: int) -> Dict[str, Tuple[bool, str]]:
     }
 
 
-def main() -> None:
+
+def _resolve_preset_args(ap, args):
+    """Resolve ``--preset`` / ``--model`` / ``--checkpoint``. Returns ``(preset, stock_t1)``.
+
+    ``qwen4-exp`` keeps the legacy Flash-Next behaviour exactly (checkpoint omitted -> published adapter download);
+    ``qwen4-35b-a3b`` without ``--checkpoint`` (or ``--checkpoint none``) serves the stock model at ``T=1``.
+    """
+    orig_ckpt = args.checkpoint
+    preset, stock_t1 = resolve_mlx_serving_args(ap, args, default_model_for_legacy="auto")
+    if preset.name == PRESET_QWEN4_EXP and orig_ckpt is None:
+        args.checkpoint = None
+        stock_t1 = False
+    return preset, stock_t1
+
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--model", default="auto", help="HF repo ID, local MLX directory, or 'auto'")
+    add_preset_argument(ap, default="qwen4-exp")
+    ap.add_argument("--model", default="auto", help="HF repo ID, local MLX directory, or 'auto' (35b preset: Chungulus/Qwen4-35B-A3B-Uncensored-MLX-6bit)")
     ap.add_argument("--bits", default=None, help="Preferred quantization tier when --model=auto (3, 4, 6, 8)")
-    ap.add_argument("--checkpoint", "--adapter", dest="checkpoint", default=None)
+    ap.add_argument("--checkpoint", "--adapter", dest="checkpoint", default=None, help="Loop adapter .safetensors, or 'none' for stock T=1")
     ap.add_argument("--variant", choices=sorted(ADAPTER_VARIANTS.keys()), default="merged")
     ap.add_argument("--adapter-repo", default=None)
     ap.add_argument("--passes", type=int, default=None, help="Recurrent core passes T (default: 2 for merged)")
@@ -303,7 +327,17 @@ def main() -> None:
     ap.add_argument("--think-cap", type=int, default=16000)
     ap.add_argument("--prompt-cache-size", type=int, default=4)
     ap.add_argument("--open-browser", action="store_true", help="Open the Browser Chat UI once ready")
-    args = ap.parse_args()
+    return ap
+
+def parse_cli(argv=None):
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+    preset, stock_t1 = _resolve_preset_args(ap, args)
+    return ap, args, preset, stock_t1
+
+def main(argv=None) -> None:
+    ap, args, preset, stock_t1 = parse_cli(argv)
+    is_moe = preset.model_family == "qwen4_moe"
 
     import mlx.core as mx
     from mlx_lm.models.cache import LRUPromptCache
@@ -325,13 +359,19 @@ def main() -> None:
     except Exception:
         pass
 
-    ckpt_path, meta_path = resolve_adapter_checkpoint(
-        args.checkpoint, variant=args.variant, repo_id=args.adapter_repo
-    )
+    if stock_t1:
+        ckpt_path, meta_path = Path("none"), None
+    else:
+        ckpt_path, meta_path = resolve_adapter_checkpoint(
+            args.checkpoint, variant=args.variant, repo_id=args.adapter_repo
+        )
     raw_meta = json.loads(meta_path.read_text(encoding="utf-8")) if (meta_path and meta_path.is_file()) else {}
     lc_meta = raw_meta.get("loop_config", raw_meta) if isinstance(raw_meta, dict) else {}
 
-    eff_passes = int(args.passes) if args.passes is not None else int(lc_meta.get("num_passes", 2))
+    if stock_t1:
+        eff_passes = 0  # stock model, no loop adapter (T=1)
+    else:
+        eff_passes = int(args.passes) if args.passes is not None else int(lc_meta.get("num_passes", 2))
     if not (0 <= eff_passes <= 8):
         ap.error(f"--passes must be in 0..8, got {eff_passes}")
 
@@ -339,7 +379,7 @@ def main() -> None:
     eff_ctx = int(args.context) if args.context is not None else default_ctx
 
     model_spec = args.model
-    if model_spec == "auto":
+    if model_spec == "auto" and not is_moe:
         local_base = find_local_qwen_next_base(ram_gb=ram_gb, explicit_bits=args.bits)
         model_spec = str(local_base) if local_base is not None else default_hf_repo_for_ram(ram_gb, args.bits)
 
@@ -365,11 +405,12 @@ def main() -> None:
                 overrides = {"num_passes": eff_passes}
                 if args.omega is not None:
                     overrides["loop_cd_omega"] = float(args.omega)
-                cfg = (
-                    FlashLoopConfig.from_metadata(raw_meta, **overrides)
-                    if raw_meta
-                    else FlashLoopConfig(**overrides)
-                )
+                if raw_meta:
+                    cfg = FlashLoopConfig.from_metadata(raw_meta, **overrides)
+                elif is_moe:
+                    cfg = FlashLoopConfig.for_qwen4_35b_a3b(**overrides)
+                else:
+                    cfg = FlashLoopConfig(**overrides)
                 model = ServedFlashLoop(base_model, cfg)
                 model.load_adapters(ckpt_path)
                 logging.info(
@@ -379,7 +420,10 @@ def main() -> None:
                     cfg.loop_cd_omega,
                 )
             else:
-                model = ServedFlashLoop(base_model, FlashLoopConfig(num_passes=1))
+                model = ServedFlashLoop(
+                    base_model,
+                    FlashLoopConfig.for_qwen4_35b_a3b(num_passes=1) if is_moe else FlashLoopConfig(num_passes=1),
+                )
 
             mtp_files = resolve_mtp_files(src_dir)
             if args.mtp_mode == "on":

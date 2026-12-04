@@ -32,6 +32,12 @@ if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
 from finalize_phase1_and_merge import math_equiv  # noqa: E402
+from looped_presets import (  # noqa: E402
+    add_preset_argument,
+    detect_preset_from_model,
+    get_preset,
+    parse_mixer_layers,
+)
 from looped_qwen_next.infer_cache import (  # noqa: E402
     BatchedLoopedKVGenerator,
     bind_loop_pipeline_devices,
@@ -286,12 +292,18 @@ def run_rlvr_on_loaded_actor(
     return final_ckpt
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Co-Resident 24k Depth-Contrastive GSPO RLVR Trainer")
+    add_preset_argument(ap)
     ap.add_argument("--model-path", required=True)
     ap.add_argument("--init-ckpt", required=True, help="Stage-1 SFT ckpt_0300.safetensors")
     ap.add_argument("--prompts-jsonl", required=True, help="rlvr_hard_prompts.jsonl")
     ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--split-layer", type=int, default=None, help="2-GPU pipeline split (preset: 24 for 48L / 20 for 40L)")
+    ap.add_argument("--core-start", type=int, default=None, help="Override Core start (default: init ckpt metadata, else preset)")
+    ap.add_argument("--core-end", type=int, default=None, help="Override Core end, exclusive (default: init ckpt metadata, else preset)")
+    ap.add_argument("--mixer-layers", type=str, default=None, help="Comma-separated mixer layers override")
+    ap.add_argument("--coda-lora-layers", type=int, default=None, help="Coda LoRA layer count override")
     ap.add_argument("--steps", type=int, default=80)
     ap.add_argument("--prompts-per-step", type=int, default=2)
     ap.add_argument("--group-t3", type=int, default=4)
@@ -306,13 +318,60 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--lam-stop", type=float, default=0.10)
     ap.add_argument("--save-every", type=int, default=20)
     ap.add_argument("--seed", type=int, default=42)
-    return ap.parse_args()
+    args = ap.parse_args(argv)
+    preset = get_preset(args.preset if args.preset else detect_preset_from_model(args.model_path))
+    args.preset = preset.name
+    if args.split_layer is None:
+        args.split_layer = preset.pipeline_split_layer  # 40L -> 20, 48L -> 24
+    return args
 
+def build_loop_config(args: argparse.Namespace, pipe_lm: Any) -> LoopNextConfig:
+    """Build `LoopNextConfig` from the init checkpoint metadata + loaded `pipe_lm.config` (hidden_size, hc_count),
+    falling back to the preset; explicit CLI overrides win. Nothing is hard-coded to one model family."""
+    from safetensors.torch import load_file
 
-def main() -> None:
-    args = parse_args()
+    from looped_qwen_next.model import infer_loop_config_from_ckpt, resolve_checkpoint_spec
+
+    preset = get_preset(args.preset)
+    cfg_model = getattr(pipe_lm, "config", None)
+    hidden = int(getattr(cfg_model, "hidden_size", preset.hidden_size))
+    hc = int(getattr(cfg_model, "hc_count", preset.hc_count))
+
+    ckpt_path, meta_path = resolve_checkpoint_spec(args.init_ckpt)
+    meta = json.loads(meta_path.read_text(encoding="utf-8")) if (meta_path and meta_path.exists()) else {}
+    tensors = load_file(str(ckpt_path), device="cpu")
+
+    overrides: Dict[str, Any] = {"hidden_size": hidden, "hc_count": hc}
+    if args.core_start is not None:
+        overrides["core_start"] = int(args.core_start)
+    if args.core_end is not None:
+        overrides["core_end"] = int(args.core_end)
+    if args.mixer_layers:
+        overrides["mixer_layers"] = parse_mixer_layers(args.mixer_layers)
+    if args.coda_lora_layers is not None:
+        overrides["coda_lora_layers"] = int(args.coda_lora_layers)
+    ckpt_cfg = infer_loop_config_from_ckpt(
+        meta,
+        tensors,
+        default_hc_count=hc,
+        default_hidden_size=hidden,
+        default_core_start=preset.core_start,
+        default_core_end=preset.core_end,
+        **overrides,
+    )
+    del tensors
+    d = ckpt_cfg.to_dict()
+    d.update(overrides)
+    d.update(num_passes=3, max_trained_passes=max(4, int(d.get("max_trained_passes") or 4)))
+    if "mixer_layers" not in overrides and not d.get("mixer_layers"):
+        d["mixer_layers"] = preset.mixer_layers
+    d.setdefault("delta_rms_match", preset.delta_rms_match)
+    return LoopNextConfig(**d)
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    args = parse_args(argv)
     if torch.cuda.device_count() < 2:
-        raise RuntimeError("Stage 2 Co-Resident RLVR requires 2 GPUs (cuda:0 L0..23 + cuda:1 L24..47)!")
+        raise RuntimeError(f"Stage 2 Co-Resident RLVR requires 2 GPUs (cuda:0 L0..{args.split_layer - 1} + cuda:1 L{args.split_layer}..)!")
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
@@ -321,9 +380,15 @@ def main() -> None:
 
     tok = AutoTokenizer.from_pretrained(args.model_path)
     pipe_lm = load_qwen4_fp8_pipeline_2gpu(
-        args.model_path, split_layer=24, dev0="cuda:0", dev1="cuda:1", ple_device="cpu", compute_dtype=torch.bfloat16
+        args.model_path,
+        split_layer=int(args.split_layer),
+        dev0="cuda:0",
+        dev1="cuda:1",
+        ple_device="cpu",
+        compute_dtype=torch.bfloat16,
     )
-    loop_cfg = LoopNextConfig(core_start=16, core_end=32, num_passes=3, max_trained_passes=4, mixer_layers=(19, 23, 27, 31))
+    loop_cfg = build_loop_config(args, pipe_lm)
+    print(f"[rlvr-init] preset={args.preset} split_layer={args.split_layer} loop_cfg={loop_cfg.to_dict()}", flush=True)
     actor = LoopedQwen4Exp(pipe_lm, loop_cfg)
     actor.load_loop_checkpoint(args.init_ckpt, verify_sha256=True)
     gen = BatchedLoopedKVGenerator(actor)

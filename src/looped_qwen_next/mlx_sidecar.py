@@ -67,6 +67,7 @@ class MlxLoopedQwen4Adapter:
         self.loop_cd_omega = float(meta.get("loop_cd_omega", 0.0))
         self.loop_cd_ref = str(meta.get("loop_cd_ref", "prev"))
         self.loop_cd_rms_mode = str(meta.get("loop_cd_rms_mode", "global"))
+        self.delta_rms_match = bool(meta.get("delta_rms_match", False))
         self.eps = 1e-6
 
     @classmethod
@@ -162,6 +163,8 @@ class MlxLoopedQwen4Adapter:
         cat_in = xp.concatenate([ns_flat, na_flat], axis=-1).astype(w["workspace_entry.entry_a_t"].dtype)
         delta_flat = (cat_in @ w["workspace_entry.entry_a_t"]) @ w["workspace_entry.entry_b_t"]
         delta4 = self._to_f32(delta_flat).reshape(*prefix, self.hc_count, self.hidden_size)
+        if self.delta_rms_match:
+            delta4 = self._rms_match(delta4, af)
 
         gs_tanh = self._to_f32(w[f"pass.{pass_idx}.workspace_entry.gs_tanh"])
         gm = self._to_f32(w[f"pass.{pass_idx}.workspace_entry.gm"])
@@ -183,6 +186,8 @@ class MlxLoopedQwen4Adapter:
         delta4 = self._to_f32((u_flat.astype(a_t.dtype) @ a_t) @ b_t).reshape(*prefix, self.hc_count, self.hidden_size)
 
         x4 = self._to_f32(h_cur).reshape(*prefix, self.hc_count, self.hidden_size)
+        if self.delta_rms_match:
+            delta4 = self._rms_match(delta4, x4)
         one_plus_dk = self._to_f32(w[f"pass.{pass_idx}.mixer.{layer_idx}.one_plus_dkappa"])
         gamma = self._to_f32(w[f"pass.{pass_idx}.mixer.{layer_idx}.gamma"])
         out4 = one_plus_dk * x4 + gamma * delta4

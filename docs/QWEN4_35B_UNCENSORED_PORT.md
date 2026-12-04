@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B-Uncensored Port Runbook
 
-Train against [`OpenUncensored/Qwen4-35B-A3B-Uncensored`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored) in BF16; serve on [`Chungulus/Qwen4-35B-A3B-Uncensored-MLX-6bit`](https://huggingface.co/Chungulus/Qwen4-35B-A3B-Uncensored-MLX-6bit). Run these steps from the repository root **after integrating the PyTorch, MLX, and scripts ports**. A Flash-Next-only checkout has neither the 35B preset nor the new dataset, pipeline, and PLE extraction scripts. The `fp8` names in the shared CLIs are historical; the 35B training checkpoint is BF16.
+Train against [`OpenUncensored/Qwen4-35B-A3B-Uncensored`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored) in BF16; serve on [`Chungulus/Qwen4-35B-A3B-Uncensored-MLX-6bit`](https://huggingface.co/Chungulus/Qwen4-35B-A3B-Uncensored-MLX-6bit). Run these steps from the repository root. The `fp8` names in the shared CLIs are historical; the 35B training checkpoint is BF16.
 
 ## Architecture and Layer Split
 

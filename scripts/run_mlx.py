@@ -30,6 +30,15 @@ from typing import List, Optional, Sequence
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+from looped_presets import (  # noqa: E402
+    PRESET_QWEN4_EXP,
+    PRESET_NAMES,
+    add_preset_argument,
+    resolve_mlx_serving_args,
+)
 
 from mlx_flash.pack_resolver import (
     ADAPTER_VARIANTS,
@@ -170,18 +179,33 @@ def _generate_turn(
     return raw_reply.strip()
 
 
-def main() -> None:
+
+def _resolve_preset_args(ap, args):
+    """Resolve ``--preset`` / ``--model`` / ``--checkpoint``. Returns ``(preset, stock_t1)``.
+
+    ``qwen4-exp`` keeps the legacy Flash-Next behaviour exactly (checkpoint omitted -> published adapter download);
+    ``qwen4-35b-a3b`` without ``--checkpoint`` (or ``--checkpoint none``) serves the stock model at ``T=1``.
+    """
+    orig_ckpt = args.checkpoint
+    preset, stock_t1 = resolve_mlx_serving_args(ap, args, default_model_for_legacy="auto")
+    if preset.name == PRESET_QWEN4_EXP and orig_ckpt is None:
+        args.checkpoint = None
+        stock_t1 = False
+    return preset, stock_t1
+
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    add_preset_argument(ap, default="qwen4-exp")
     ap.add_argument(
         "--model",
         default="auto",
         help="HF repo ID, local MLX directory, or 'auto' to reuse ~/.mlx-serve/models or HF cache (default: auto)",
     )
     ap.add_argument("--bits", default=None, help="Preferred quantization tier when --model=auto (3, 4, 6, 8)")
-    ap.add_argument("--checkpoint", "--adapter", dest="checkpoint", default=None)
+    ap.add_argument("--checkpoint", "--adapter", dest="checkpoint", default=None, help="Loop adapter .safetensors, or 'none' for stock T=1")
     ap.add_argument("--variant", choices=sorted(ADAPTER_VARIANTS.keys()), default="merged")
     ap.add_argument("--adapter-repo", default=None)
     ap.add_argument("--passes", type=int, default=None, help="Recurrent core passes T (default: from adapter metadata, 2 for merged)")
@@ -197,7 +221,17 @@ def main() -> None:
         default="Find all positive integers n such that n^2 + 19n + 89 is a perfect square.",
         help="One-shot prompt (ignored when --chat is set)",
     )
-    args = ap.parse_args()
+    return ap
+
+def parse_cli(argv=None):
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+    preset, stock_t1 = _resolve_preset_args(ap, args)
+    return ap, args, preset, stock_t1
+
+def main(argv=None) -> None:
+    ap, args, preset, stock_t1 = parse_cli(argv)
+    is_moe = preset.model_family == "qwen4_moe"
 
     from mlx_flash.looped_qwen38_flash import FlashLoopConfig, LoopedQwen38Flash
     from mlx_flash.qwen4_exp_mlx import load_qwen4_exp_model
@@ -206,31 +240,45 @@ def main() -> None:
     ram_gb = detect_mac_ram_gb()
     _configure_metal_limits(ram_gb)
 
-    ckpt_path, meta_path = resolve_adapter_checkpoint(
-        args.checkpoint, variant=args.variant, repo_id=args.adapter_repo
-    )
+    if stock_t1:
+        ckpt_path, meta_path = Path("none"), None
+    else:
+        ckpt_path, meta_path = resolve_adapter_checkpoint(
+            args.checkpoint, variant=args.variant, repo_id=args.adapter_repo
+        )
     raw_meta = json.loads(meta_path.read_text(encoding="utf-8")) if (meta_path and meta_path.is_file()) else {}
     lc_meta = raw_meta.get("loop_config", raw_meta) if isinstance(raw_meta, dict) else {}
 
-    eff_passes = int(args.passes) if args.passes is not None else int(lc_meta.get("num_passes", 2))
+    if stock_t1:
+        eff_passes = 1  # stock model, no loop adapter
+    else:
+        eff_passes = int(args.passes) if args.passes is not None else int(lc_meta.get("num_passes", 2))
     if not (1 <= eff_passes <= 8):
         ap.error(f"--passes must be in 1..8, got {eff_passes}")
 
     overrides = {"num_passes": eff_passes, "loop_cd_thinking": not bool(args.direct)}
     if args.omega is not None:
         overrides["loop_cd_omega"] = float(args.omega)
-    cfg = FlashLoopConfig.from_metadata(raw_meta, **overrides) if raw_meta else FlashLoopConfig(**overrides)
+    if raw_meta and not stock_t1:
+        cfg = FlashLoopConfig.from_metadata(raw_meta, **overrides)
+    elif is_moe:
+        cfg = FlashLoopConfig.for_qwen4_35b_a3b(**overrides)
+    else:
+        cfg = FlashLoopConfig(**overrides)
 
     model_spec = args.model
-    if model_spec == "auto":
+    if model_spec == "auto" and not is_moe:
         local_base = find_local_qwen_next_base(ram_gb=ram_gb, explicit_bits=args.bits)
         model_spec = str(local_base) if local_base is not None else default_hf_repo_for_ram(ram_gb, args.bits)
 
     print(f"==> Loading Qwen3.8-Flash-Next base pack: {model_spec}")
     base_model, tokenizer = load_qwen4_exp_model(model_spec)
-    print(f"==> Attaching Looped Qwen3.8-Flash-Next adapter ({ckpt_path.name}, T={eff_passes})...")
     model = LoopedQwen38Flash(base_model, cfg)
-    model.load_adapters(ckpt_path)
+    if stock_t1:
+        print("==> No loop adapter (--checkpoint none): stock T=1")
+    else:
+        print(f"==> Attaching Looped adapter ({ckpt_path.name}, T={eff_passes}, preset={preset.name})...")
+        model.load_adapters(ckpt_path)
     model.eval()
 
     src_dir = getattr(base_model, "_source_model_dir", None)

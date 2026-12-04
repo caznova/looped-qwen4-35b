@@ -33,7 +33,7 @@ from looped_qwen_next.model import (  # noqa: E402
 )
 
 
-def main() -> None:
+def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description="Pre-fold LoopedQwen4Exp checkpoint for mlx-serve qwen4_exp runtime")
     ap.add_argument(
         "--ckpt",
@@ -44,7 +44,7 @@ def main() -> None:
     ap.add_argument("--num-passes", type=int, default=None, help="Target pass count T (defaults to checkpoint num_passes)")
     ap.add_argument("--cd-omega", type=float, default=None, help="LoopCD omega override (defaults to checkpoint config)")
     ap.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     ckpt_path, meta_path = resolve_checkpoint_spec(str(args.ckpt))
     meta = json.loads(meta_path.read_text(encoding="utf-8")) if (meta_path and meta_path.exists()) else {}
@@ -66,6 +66,7 @@ def main() -> None:
         raw = raw_loaded
         bridges = {}
     T = int(lcfg.num_passes if args.num_passes is None else args.num_passes)
+    drm = bool(getattr(lcfg, "delta_rms_match", False))
     exported: Dict[str, torch.Tensor] = {}
 
     # 1. Pre-fold `FourStreamWorkspaceEntry` per extra pass `p = 1 .. T - 1`
@@ -82,7 +83,8 @@ def main() -> None:
             gs = gs + raw["workspace_entry.g_state_pass"][p_eff].float() + raw["workspace_entry.g_state_rem"][r_eff].float()
             gm = gm + raw["workspace_entry.g_mix_pass"][p_eff].float() + raw["workspace_entry.g_mix_rem"][r_eff].float()
         exported[f"pass.{p}.workspace_entry.gs_tanh"] = torch.tanh(gs).contiguous()
-        exported[f"pass.{p}.workspace_entry.gm"] = gm.contiguous()
+        # v4 (`delta_rms_match`): runtime uses `tanh(gm) * rms_match(delta, af)`; legacy uses `gm * delta`.
+        exported[f"pass.{p}.workspace_entry.gm"] = (torch.tanh(gm) if drm else gm).contiguous()
 
     # 2. Pre-fold `GroupedCrossPassMixer` per macro-block boundary & pass `p = 1 .. T - 1`
     for lid in lcfg.mixer_layers:
@@ -97,8 +99,9 @@ def main() -> None:
             if f"{pfx}.gamma_pass" in raw:
                 g = g + raw[f"{pfx}.gamma_pass"][p_eff].float() + raw[f"{pfx}.gamma_rem"][r_eff].float()
                 dk = dk + raw[f"{pfx}.dkappa_pass"][p_eff].float() + raw[f"{pfx}.dkappa_rem"][r_eff].float()
-            exported[f"pass.{p}.mixer.{lid}.gamma"] = g.contiguous()
-            exported[f"pass.{p}.mixer.{lid}.one_plus_dkappa"] = (1.0 + dk).contiguous()
+            # v4: `x + tanh(dk) * x + tanh(g) * rms_match(delta, x)`; legacy: `x + dk * x + g * delta`.
+            exported[f"pass.{p}.mixer.{lid}.gamma"] = (torch.tanh(g) if drm else g).contiguous()
+            exported[f"pass.{p}.mixer.{lid}.one_plus_dkappa"] = (1.0 + (torch.tanh(dk) if drm else dk)).contiguous()
 
     # 3. Pre-fold Core (`p = 1..T-1`) and Coda Stem LoRA pairs `(A.T, B_eff.T)`
     lora_bases = sorted({k[: -len(".lora_a")] for k in raw if k.endswith(".lora_a")})
@@ -133,6 +136,9 @@ def main() -> None:
 
     sidecar = {
         "format": "mlx_serve_looped_qwen4_exp_v1",
+        "model_family": "qwen4_moe" if int(lcfg.hidden_size) == 2048 else "qwen4_exp",
+        "delta_rms_match": drm,
+        "gates_prefolded_tanh": drm,
         "source_ckpt": ckpt_path.name,
         "source_schema": "alesha_v3" if was_alesha_v3 else "looped_qwen4_exp_v1",
         "sha256": sha,
