@@ -435,7 +435,7 @@ def cmd_deploy(args: argparse.Namespace) -> None:
     _ssh_run(
         host,
         port,
-        f"setsid nohup bash -c 'sleep {sd_secs}; echo \"[$(date -u)] selfdestruct firing\" >> /workspace/selfdestruct.log; command -v runpodctl >/dev/null && runpodctl remove pod \"$RUNPOD_POD_ID\" >> /workspace/selfdestruct.log 2>&1 || true' >/dev/null 2>&1 </dev/null &",
+        f"setsid nohup bash -c 'sleep {sd_secs}; [ -f /etc/rp_environment ] && source /etc/rp_environment; echo \"[$(date -u)] selfdestruct firing {pod_id}\" >> /workspace/selfdestruct.log; command -v runpodctl >/dev/null && runpodctl remove pod \"{pod_id}\" >> /workspace/selfdestruct.log 2>&1 || true' >/dev/null 2>&1 </dev/null &",
         privkey,
         kh,
     )
@@ -451,8 +451,8 @@ export HF_XET_HIGH_PERFORMANCE=1
 export PIP_NO_INPUT=1
 export PIP_BREAK_SYSTEM_PACKAGES=1
 CUDA_MAJ=$(nvidia-smi | sed -n 's/.*CUDA Version: \\([0-9]*\\)\\..*/\\1/p' | head -n1)
-echo "[$(date -u '+%FT%TZ')] Host driver CUDA major=${CUDA_MAJ:-12}"
-if [ "${CUDA_MAJ:-12}" -ge 13 ]; then
+echo "[$(date -u '+%FT%TZ')] Host driver CUDA major=${{CUDA_MAJ:-12}}"
+if [ "${{CUDA_MAJ:-12}}" -ge 13 ]; then
   echo "[$(date -u '+%FT%TZ')] CUDA 13+ detected -> installing vLLM 0.34.0 + transformers 5.26+"
   uv pip install --python /usr/bin/python3 --system --break-system-packages --extra-index-url https://wheels.vllm.ai/0.34.0/cu130 "vllm==0.34.0" "huggingface_hub[hf_xet]" "safetensors>=0.4.5" "pyarrow" "datasets" "accelerate>=1.2.0" "einops" "tiktoken"
   uv pip install --python /usr/bin/python3 --system --break-system-packages --no-deps "transformers>=5.26.0" "fla-core" "flash-linear-attention"
