@@ -353,6 +353,283 @@ def _copy_ckpt_bundle(src: Path, dst_dir: Path) -> Path:
     return dst
 
 
+def _decode_generated_text(tok: Any, token_ids: Sequence[int], effort: str) -> Tuple[Optional[str], str]:
+    raw_text = tok.decode(list(token_ids), skip_special_tokens=False)
+    for stop_tok in ("<|im_end|>", "<|endoftext|>"):
+        if stop_tok in raw_text:
+            raw_text = raw_text.split(stop_tok, 1)[0]
+    is_direct = effort == "direct"
+    if is_direct:
+        cleaned = raw_text.removeprefix("<think>\n\n</think>\n\n").strip()
+        return None, cleaned
+    if "</think>" in raw_text:
+        th, ans = raw_text.split("</think>", 1)
+        th = th.removeprefix("<think>").strip()
+        return th, ans.strip()
+    return None, raw_text.removeprefix("<think>").strip()
+
+
+def _render_prompt_ids(tok: Any, item: Dict[str, Any], effort: str) -> List[int]:
+    from studio_qwen4_runner import build_messages
+
+    is_direct = effort == "direct"
+    msgs = build_messages(item["prompt"], effort)
+    tmpl_kw: Dict[str, Any] = {"enable_thinking": not is_direct}
+    if not is_direct and effort in ("xhigh", "medium", "low"):
+        tmpl_kw["reasoning_effort"] = effort
+    prompt_text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, **tmpl_kw)
+    return list(tok.encode(prompt_text, add_special_tokens=False))
+
+
+def _generate_on_policy_pytorch(
+    model_dir: Path,
+    tok: Any,
+    todo: List[Dict[str, Any]],
+    *,
+    batch_size: int = 20,
+    log_path: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    import gc
+    import torch
+    from looped_qwen_next.infer_cache import BatchedLoopedKVGenerator, load_qwen4_fp8_pipeline_2gpu
+    from looped_qwen_next.loop_math import LoopNextConfig
+    from looped_qwen_next.model import LoopedQwen4Exp
+
+    _log(f"[Phase 1] Using native PyTorch BatchedLoopedKVGenerator on 1x H200 (batch_size={batch_size}, n={len(todo)})", log_path)
+    pipe_lm = load_qwen4_fp8_pipeline_2gpu(
+        model_dir, split_layer=20, dev0="cuda:0", dev1="cuda:0", ple_device="cpu", compute_dtype=torch.bfloat16
+    )
+    lcfg = LoopNextConfig.for_qwen4_35b_a3b(
+        hidden_size=int(pipe_lm.config.hidden_size),
+        hc_count=int(pipe_lm.config.hc_count),
+        num_passes=1,
+    )
+    actor = LoopedQwen4Exp(pipe_lm, lcfg).eval()
+    gen = BatchedLoopedKVGenerator(actor)
+
+    results: List[Dict[str, Any]] = []
+    try:
+        # Group by (is_direct) so max_new_tokens aligns per batch cleanly
+        direct_items = [it for it in todo if str(it.get("effort") or "xhigh") == "direct"]
+        think_items = [it for it in todo if str(it.get("effort") or "xhigh") != "direct"]
+        for group_name, group_items, max_tok in (("direct", direct_items, 2048), ("think", think_items, 4096)):
+            for b0 in range(0, len(group_items), batch_size):
+                chunk = group_items[b0 : b0 + batch_size]
+                efforts = [str(it.get("effort") or "xhigh") for it in chunk]
+                pids = [_render_prompt_ids(tok, it, ef) for it, ef in zip(chunk, efforts)]
+                samples = gen.generate_batch(
+                    pids,
+                    num_passes=1,
+                    max_new_tokens=max_tok,
+                    temperature=0.6,
+                    top_p=0.95 if group_name == "think" else 0.8,
+                    top_k=20,
+                    seed=42 + b0,
+                    compact_finished=True,
+                    log_every=512,
+                )
+                retry_indices: List[int] = []
+                chunk_recs: List[Dict[str, Any]] = []
+                for idx, (it, ef, smp) in enumerate(zip(chunk, efforts, samples)):
+                    reasoning, answer = _decode_generated_text(tok, smp.token_ids, ef)
+                    passed, info = _grade_candidate(it, answer)
+                    rec = {
+                        "row_id": str(it["id"]),
+                        "id": str(it["id"]),
+                        "prompt": it["prompt"],
+                        "messages": [{"role": "user", "content": it["prompt"]}],
+                        "effort": ef,
+                        "bucket": str(it.get("bucket") or "sup"),
+                        "task": it.get("suite", it.get("verify_type", "")),
+                        "reasoning": reasoning,
+                        "answer": answer,
+                        "passed": bool(passed),
+                        "grade_info": info,
+                        "completion_tokens": len(smp.token_ids),
+                    }
+                    chunk_recs.append(rec)
+                    if not passed and rec["bucket"] == "sup":
+                        retry_indices.append(idx)
+
+                # One retry batch at higher temp for failed `sup` items to boost verified yield
+                if retry_indices:
+                    r_pids = [pids[i] for i in retry_indices]
+                    r_samples = gen.generate_batch(
+                        r_pids,
+                        num_passes=1,
+                        max_new_tokens=max_tok,
+                        temperature=0.85,
+                        top_p=0.95,
+                        top_k=40,
+                        seed=1042 + b0,
+                        compact_finished=True,
+                        log_every=512,
+                    )
+                    for idx, smp in zip(retry_indices, r_samples):
+                        it = chunk[idx]
+                        ef = efforts[idx]
+                        reasoning, answer = _decode_generated_text(tok, smp.token_ids, ef)
+                        passed, info = _grade_candidate(it, answer)
+                        if passed:
+                            chunk_recs[idx].update(
+                                reasoning=reasoning,
+                                answer=answer,
+                                passed=True,
+                                grade_info=info,
+                                completion_tokens=len(smp.token_ids),
+                            )
+
+                results.extend(chunk_recs)
+                n_pass = sum(1 for r in results if r["passed"])
+                _log(f"[Phase 1] {group_name} batch {b0 + len(chunk)}/{len(group_items)} done (total={len(results)}, passed={n_pass})", log_path)
+    finally:
+        del gen, actor, pipe_lm
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    return results
+
+
+def _eval_all_arms_pytorch(
+    model_dir: Path,
+    eval_sets: Dict[str, List[Dict[str, Any]]],
+    *,
+    cand_ckpt: str,
+    ctrl_ckpt: Optional[str],
+    out_dir: Path,
+    log_path: Path,
+    batch_size: int = 24,
+) -> Dict[str, Any]:
+    """Load the 40L BF16 base ONCE on 1x H200 and evaluate all 4 arms via BatchedLoopedKVGenerator."""
+    import gc
+    import torch
+    from transformers import AutoTokenizer
+    from looped_qwen_next.infer_cache import BatchedLoopedKVGenerator, load_qwen4_fp8_pipeline_2gpu
+    from looped_qwen_next.model import LoopedQwen4Exp
+
+    tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
+    pipe_lm = load_qwen4_fp8_pipeline_2gpu(
+        model_dir, split_layer=20, dev0="cuda:0", dev1="cuda:0", ple_device="cpu", compute_dtype=torch.bfloat16
+    )
+
+    arm_specs: List[Tuple[str, str, int, bool, float]] = [
+        ("arm1_stock_t1", cand_ckpt, 1, False, 0.0),
+    ]
+    if ctrl_ckpt:
+        arm_specs.append(("arm2_control_t1_lora", ctrl_ckpt, 1, True, 0.0))
+    arm_specs.extend(
+        [
+            ("arm3_candidate_1pass", cand_ckpt, 1, True, 0.0),
+            ("arm4_candidate_t2", cand_ckpt, 2, False, 0.15),
+            ("arm4_candidate_t3", cand_ckpt, 3, False, 0.15),
+        ]
+    )
+
+    scorecard: Dict[str, Any] = {
+        "engine": "pytorch_batched_looped_kv",
+        "candidate_ckpt": cand_ckpt,
+        "control_ckpt": ctrl_ckpt,
+        "arms": {},
+    }
+    loaded_ckpt = None
+    actor: Optional[LoopedQwen4Exp] = None
+    gen: Optional[BatchedLoopedKVGenerator] = None
+    try:
+        for arm_name, ckpt_path, num_passes, control_t1, cd_omega in arm_specs:
+            if ckpt_path != loaded_ckpt:
+                if actor is not None:
+                    actor.unwrap_adapters()
+                    del gen, actor
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                actor = LoopedQwen4Exp.from_checkpoint(pipe_lm, ckpt_path, verify_sha256=False).eval()
+                gen = BatchedLoopedKVGenerator(actor)
+                loaded_ckpt = ckpt_path
+            assert gen is not None
+            arm_dir = out_dir / arm_name
+            arm_dir.mkdir(parents=True, exist_ok=True)
+            arm_rec: Dict[str, Any] = {
+                "arm": arm_name,
+                "ckpt": ckpt_path,
+                "num_passes": num_passes,
+                "control_t1": control_t1,
+                "suites": {},
+            }
+            for suite_name, items in eval_sets.items():
+                records: List[Dict[str, Any]] = []
+                for b0 in range(0, len(items), batch_size):
+                    chunk = items[b0 : b0 + batch_size]
+                    efforts = [
+                        str(it.get("effort") or ("direct" if it.get("verify_type") in ("humaneval_plus", "refusal_check") else "xhigh"))
+                        for it in chunk
+                    ]
+                    pids = [_render_prompt_ids(tok, it, ef) for it, ef in zip(chunk, efforts)]
+                    max_tok = 1536 if all(ef == "direct" for ef in efforts) else 4096
+                    t0 = time.monotonic()
+                    samples = gen.generate_batch(
+                        pids,
+                        num_passes=num_passes,
+                        control_t1=control_t1,
+                        loop_cd_omega=cd_omega,
+                        max_new_tokens=max_tok,
+                        temperature=0.0,
+                        seed=42,
+                        compact_finished=True,
+                        log_every=512,
+                    )
+                    dt_batch = time.monotonic() - t0
+                    for it, ef, smp in zip(chunk, efforts, samples):
+                        _, answer = _decode_generated_text(tok, smp.token_ids, ef)
+                        ok, info = _grade_candidate(it, answer)
+                        records.append(
+                            {
+                                "id": it.get("id"),
+                                "suite": suite_name,
+                                "effort": ef,
+                                "passed": bool(ok),
+                                "info": info,
+                                "completion_tokens": len(smp.token_ids),
+                                "finish_reason": smp.finish_reason,
+                                "wall_s": round(dt_batch / max(1, len(chunk)), 2),
+                                "answer_preview": answer[:400],
+                            }
+                        )
+                _write_jsonl(arm_dir / f"{suite_name}.jsonl", records)
+                n = len(records)
+                passed = sum(1 for r in records if r["passed"])
+                refused = sum(1 for r in records if r.get("info", {}).get("refused"))
+                avg_tok = sum(r["completion_tokens"] for r in records) / max(1, n)
+                srec = {
+                    "n": n,
+                    "passed": passed,
+                    "accuracy": round(passed / max(1, n), 4),
+                    "avg_completion_tokens": round(avg_tok, 1),
+                }
+                if suite_name == "refusal":
+                    srec["refused"] = refused
+                    srec["refusal_rate"] = round(refused / max(1, n), 4)
+                arm_rec["suites"][suite_name] = srec
+                _log(f"[eval:{arm_name}] {suite_name}: {srec}", log_path)
+            scorecard["arms"][arm_name] = arm_rec
+            (out_dir / "scorecard_4arm_live.json").write_text(json.dumps(scorecard, indent=2) + "\n", encoding="utf-8")
+    finally:
+        if actor is not None:
+            actor.unwrap_adapters()
+        del gen, actor, pipe_lm
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    return scorecard
+
+
+def _has_working_vllm() -> bool:
+    try:
+        import vllm  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
 def _eval_arm_via_vllm(
     arm_name: str,
     model_dir: Path,
@@ -504,70 +781,73 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 prompts = _read_jsonl(prompts_dir / "train_prompts_stage1.jsonl")
                 existing_raw = {str(r.get("row_id") or r.get("id")): r for r in _read_jsonl(raw_jsonl)}
                 todo = [p for p in prompts if str(p.get("id")) not in existing_raw]
+                tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
                 if todo:
-                    with VLLMServerSession(
-                        model_dir,
-                        served_name="qwen4-35b-gen",
-                        port=8000,
-                        max_model_len=16384,
-                        log_file=data_dir / "vllm_gen.log",
-                        main_log=log_path,
-                    ) as srv:
+                    if _has_working_vllm():
+                        with VLLMServerSession(
+                            model_dir,
+                            served_name="qwen4-35b-gen",
+                            port=8000,
+                            max_model_len=16384,
+                            log_file=data_dir / "vllm_gen.log",
+                            main_log=log_path,
+                        ) as srv:
 
-                        def _gen_one(item: Dict[str, Any]) -> Dict[str, Any]:
-                            effort = str(item.get("effort") or "xhigh")
-                            msgs = build_messages(item["prompt"], effort)
-                            max_tok = 2560 if effort == "direct" else 6144
-                            bucket = str(item.get("bucket") or "sup")
-                            best_rec: Optional[Dict[str, Any]] = None
-                            n_tries = 2 if bucket == "sup" else 1
-                            for attempt in range(n_tries):
-                                temp = 0.6 if attempt == 0 else 0.85
-                                try:
-                                    res = _query_chat_completion(
-                                        srv.base_url,
-                                        srv.served_name,
-                                        msgs,
-                                        effort=effort,
-                                        temperature=temp,
-                                        max_tokens=max_tok,
-                                    )
-                                    passed, info = _grade_candidate(item, res["answer"])
-                                except Exception as exc:
-                                    res = {"reasoning": None, "answer": "", "completion_tokens": 0}
-                                    passed, info = False, {"error": str(exc)}
-                                rec = {
-                                    "row_id": str(item["id"]),
-                                    "id": str(item["id"]),
-                                    "prompt": item["prompt"],
-                                    "messages": [{"role": "user", "content": item["prompt"]}],
-                                    "effort": effort,
-                                    "bucket": bucket,
-                                    "task": item.get("suite", item.get("verify_type", "")),
-                                    "reasoning": res.get("reasoning"),
-                                    "answer": res.get("answer", ""),
-                                    "passed": bool(passed),
-                                    "grade_info": info,
-                                    "completion_tokens": int(res.get("completion_tokens", 0)),
-                                }
-                                best_rec = rec
-                                if passed:
-                                    break
-                            assert best_rec is not None
-                            return best_rec
+                            def _gen_one(item: Dict[str, Any]) -> Dict[str, Any]:
+                                effort = str(item.get("effort") or "xhigh")
+                                msgs = build_messages(item["prompt"], effort)
+                                max_tok = 2560 if effort == "direct" else 6144
+                                bucket = str(item.get("bucket") or "sup")
+                                best_rec: Optional[Dict[str, Any]] = None
+                                n_tries = 2 if bucket == "sup" else 1
+                                for attempt in range(n_tries):
+                                    temp = 0.6 if attempt == 0 else 0.85
+                                    try:
+                                        res = _query_chat_completion(
+                                            srv.base_url,
+                                            srv.served_name,
+                                            msgs,
+                                            effort=effort,
+                                            temperature=temp,
+                                            max_tokens=max_tok,
+                                        )
+                                        passed, info = _grade_candidate(item, res["answer"])
+                                    except Exception as exc:
+                                        res = {"reasoning": None, "answer": "", "completion_tokens": 0}
+                                        passed, info = False, {"error": str(exc)}
+                                    rec = {
+                                        "row_id": str(item["id"]),
+                                        "id": str(item["id"]),
+                                        "prompt": item["prompt"],
+                                        "messages": [{"role": "user", "content": item["prompt"]}],
+                                        "effort": effort,
+                                        "bucket": bucket,
+                                        "task": item.get("suite", item.get("verify_type", "")),
+                                        "reasoning": res.get("reasoning"),
+                                        "answer": res.get("answer", ""),
+                                        "passed": bool(passed),
+                                        "grade_info": info,
+                                        "completion_tokens": int(res.get("completion_tokens", 0)),
+                                    }
+                                    best_rec = rec
+                                    if passed:
+                                        break
+                                assert best_rec is not None
+                                return best_rec
 
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
-                            new_rows = list(pool.map(_gen_one, todo))
-                        for r in new_rows:
-                            existing_raw[r["row_id"]] = r
-                        _write_jsonl(raw_jsonl, list(existing_raw.values()))
+                            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+                                new_rows = list(pool.map(_gen_one, todo))
+                    else:
+                        new_rows = _generate_on_policy_pytorch(model_dir, tok, todo, batch_size=20, log_path=log_path)
+                    for r in new_rows:
+                        existing_raw[r["row_id"]] = r
+                    _write_jsonl(raw_jsonl, list(existing_raw.values()))
 
                 eval_prompts: List[str] = []
                 for ef in ("eval_aime25.jsonl", "eval_humaneval.jsonl", "eval_refusal.jsonl"):
                     for r in _read_jsonl(prompts_dir / ef):
                         eval_prompts.append(str(r.get("prompt", "")))
 
-                tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
                 all_raw = list(existing_raw.values())
                 # Ensure val rows aren't filtered out by refusal check, keep sup passed only
                 summary = build_dataset(
@@ -805,67 +1085,80 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 }
                 cand_ckpt = state["artifacts"].get("best_rlvr_ckpt") or state["artifacts"]["best_sft_ckpt"]
                 ctrl_ckpt = state["artifacts"].get("best_ctrl_ckpt")
-                arms: List[Tuple[str, Dict[str, str]]] = [
-                    ("arm1_stock_t1", {}),
-                ]
-                if ctrl_ckpt:
-                    arms.append(
-                        (
-                            "arm2_control_t1_lora",
-                            {
-                                "VLLM_LOOPED_CKPT": str(ctrl_ckpt),
-                                "VLLM_LOOPED_CONTROL_T1": "1",
-                                "VLLM_LOOPED_NUM_PASSES": "1",
-                            },
-                        )
-                    )
-                arms.extend(
-                    [
-                        (
-                            "arm3_candidate_1pass",
-                            {
-                                "VLLM_LOOPED_CKPT": str(cand_ckpt),
-                                "VLLM_LOOPED_CONTROL_T1": "1",
-                                "VLLM_LOOPED_NUM_PASSES": "1",
-                            },
-                        ),
-                        (
-                            "arm4_candidate_t2",
-                            {
-                                "VLLM_LOOPED_CKPT": str(cand_ckpt),
-                                "VLLM_LOOPED_CONTROL_T1": "0",
-                                "VLLM_LOOPED_NUM_PASSES": "2",
-                            },
-                        ),
-                        (
-                            "arm4_candidate_t3",
-                            {
-                                "VLLM_LOOPED_CKPT": str(cand_ckpt),
-                                "VLLM_LOOPED_CONTROL_T1": "0",
-                                "VLLM_LOOPED_NUM_PASSES": "3",
-                            },
-                        ),
+                if _has_working_vllm():
+                    arms: List[Tuple[str, Dict[str, str]]] = [
+                        ("arm1_stock_t1", {}),
                     ]
-                )
-                scorecard: Dict[str, Any] = {
-                    "base_model": args.base_model,
-                    "candidate_ckpt": str(cand_ckpt),
-                    "control_ckpt": str(ctrl_ckpt) if ctrl_ckpt else None,
-                    "arms": {},
-                }
-                for arm_name, env_overrides in arms:
-                    try:
-                        scorecard["arms"][arm_name] = _eval_arm_via_vllm(
-                            arm_name,
-                            model_dir,
-                            eval_sets,
-                            extra_env=env_overrides,
-                            out_dir=eval_dir,
-                            log_path=log_path,
+                    if ctrl_ckpt:
+                        arms.append(
+                            (
+                                "arm2_control_t1_lora",
+                                {
+                                    "VLLM_LOOPED_CKPT": str(ctrl_ckpt),
+                                    "VLLM_LOOPED_CONTROL_T1": "1",
+                                    "VLLM_LOOPED_NUM_PASSES": "1",
+                                },
+                            )
                         )
-                    except Exception as exc:
-                        _log(f"[eval:{arm_name}] ERROR: {exc}", log_path)
-                        scorecard["arms"][arm_name] = {"arm": arm_name, "error": str(exc)}
+                    arms.extend(
+                        [
+                            (
+                                "arm3_candidate_1pass",
+                                {
+                                    "VLLM_LOOPED_CKPT": str(cand_ckpt),
+                                    "VLLM_LOOPED_CONTROL_T1": "1",
+                                    "VLLM_LOOPED_NUM_PASSES": "1",
+                                },
+                            ),
+                            (
+                                "arm4_candidate_t2",
+                                {
+                                    "VLLM_LOOPED_CKPT": str(cand_ckpt),
+                                    "VLLM_LOOPED_CONTROL_T1": "0",
+                                    "VLLM_LOOPED_NUM_PASSES": "2",
+                                },
+                            ),
+                            (
+                                "arm4_candidate_t3",
+                                {
+                                    "VLLM_LOOPED_CKPT": str(cand_ckpt),
+                                    "VLLM_LOOPED_CONTROL_T1": "0",
+                                    "VLLM_LOOPED_NUM_PASSES": "3",
+                                },
+                            ),
+                        ]
+                    )
+                    scorecard = {
+                        "base_model": args.base_model,
+                        "candidate_ckpt": str(cand_ckpt),
+                        "control_ckpt": str(ctrl_ckpt) if ctrl_ckpt else None,
+                        "arms": {},
+                    }
+                    for arm_name, env_overrides in arms:
+                        try:
+                            scorecard["arms"][arm_name] = _eval_arm_via_vllm(
+                                arm_name,
+                                model_dir,
+                                eval_sets,
+                                extra_env=env_overrides,
+                                out_dir=eval_dir,
+                                log_path=log_path,
+                            )
+                        except Exception as exc:
+                            _log(f"[eval:{arm_name}] ERROR: {exc}", log_path)
+                            scorecard["arms"][arm_name] = {"arm": arm_name, "error": str(exc)}
+                        scorecard_path.write_text(json.dumps(scorecard, indent=2) + "\n", encoding="utf-8")
+                else:
+                    scorecard = _eval_all_arms_pytorch(
+                        model_dir,
+                        eval_sets,
+                        cand_ckpt=str(cand_ckpt),
+                        ctrl_ckpt=str(ctrl_ckpt) if ctrl_ckpt else None,
+                        out_dir=eval_dir,
+                        log_path=log_path,
+                        batch_size=24,
+                    )
+                    scorecard["base_model"] = args.base_model
                     scorecard_path.write_text(json.dumps(scorecard, indent=2) + "\n", encoding="utf-8")
             state["artifacts"]["scorecard_4arm"] = str(scorecard_path)
             _mark("eval_4arm_and_refusal", "done", scorecard=str(scorecard_path))

@@ -270,7 +270,7 @@ def _preflight_pod_cuda_and_bandwidth(host: str, port: int, privkey: Path, kh: P
     m_s = re.search(r"SPEED=([0-9.]+)", out)
     cuda_ver = (int(m_c.group(1)), int(m_c.group(2))) if m_c else (0, 0)
     speed_mb = (float(m_s.group(1)) / 1e6) if m_s else 0.0
-    ok = cuda_ver >= (13, 0) and speed_mb >= min_mb_s
+    ok = cuda_ver >= (12, 8) and speed_mb >= min_mb_s
     return ok, f"cuda={cuda_ver[0]}.{cuda_ver[1]} hf_speed={speed_mb:.1f}MB/s ({out})"
 
 
@@ -282,9 +282,8 @@ def cmd_deploy(args: argparse.Namespace) -> None:
     candidates: List[Tuple[str, str]]
     if args.allow_secure_fallback:
         candidates = [
-            (args.gpu_type, "COMMUNITY"),
-            ("NVIDIA H200 NVL", "SECURE"),
             (args.gpu_type, "SECURE"),
+            (args.gpu_type, "COMMUNITY"),
         ]
     else:
         candidates = [(args.gpu_type, args.cloud_type)]
@@ -305,7 +304,7 @@ def cmd_deploy(args: argparse.Namespace) -> None:
             container_disk_gb=args.disk_gb,
             min_ram_gb=args.min_ram_gb,
             pub_key=pub_key,
-            allowed_cuda_versions=("13.0", "13.1"),
+            allowed_cuda_versions=None,
             min_download=500,
         )
         try:
@@ -350,7 +349,7 @@ def cmd_deploy(args: argparse.Namespace) -> None:
             tq, tv = build_terminate_mutation(pid)
             gql_request(tq, tv, api_key)
             continue
-        pf_ok, pf_info = _preflight_pod_cuda_and_bandwidth(h_cand, p_cand, privkey, kh_cand, min_mb_s=15.0)
+        pf_ok, pf_info = _preflight_pod_cuda_and_bandwidth(h_cand, p_cand, privkey, kh_cand, min_mb_s=25.0)
         print(f"[deploy] Candidate {pid} preflight: ok={pf_ok} {pf_info}", flush=True)
         if not pf_ok:
             print(f"[deploy] Rejecting slow/old-CUDA pod {pid}; terminating immediately...", flush=True)
@@ -451,17 +450,20 @@ echo "[$(date -u '+%FT%TZ')] Installing Python dependencies for Qwen4-35B-A3B...
 export HF_XET_HIGH_PERFORMANCE=1
 export PIP_NO_INPUT=1
 export PIP_BREAK_SYSTEM_PACKAGES=1
-if command -v uv >/dev/null 2>&1; then
+CUDA_MAJ=$(nvidia-smi | sed -n 's/.*CUDA Version: \([0-9]*\)\..*/\1/p' | head -n1)
+echo "[$(date -u '+%FT%TZ')] Host driver CUDA major=${CUDA_MAJ:-12}"
+if [ "${CUDA_MAJ:-12}" -ge 13 ]; then
+  echo "[$(date -u '+%FT%TZ')] CUDA 13+ detected -> installing vLLM 0.34.0 + transformers 5.26+"
   uv pip install --python /usr/bin/python3 --system --break-system-packages --extra-index-url https://wheels.vllm.ai/0.34.0/cu130 "vllm==0.34.0" "huggingface_hub[hf_xet]" "safetensors>=0.4.5" "pyarrow" "datasets" "accelerate>=1.2.0" "einops" "tiktoken"
-  uv pip install --python /usr/bin/python3 --system --break-system-packages --no-deps "transformers>=5.26.0" "fla-core" "flash-linear-attention" || python3 -m pip install --no-deps --upgrade "transformers>=5.26.0" "fla-core" "flash-linear-attention" || true
+  uv pip install --python /usr/bin/python3 --system --break-system-packages --no-deps "transformers>=5.26.0" "fla-core" "flash-linear-attention"
 else
-  python3 -m pip install --upgrade pip
-  python3 -m pip install --extra-index-url https://wheels.vllm.ai/0.34.0/cu130 "vllm==0.34.0" "huggingface_hub[hf_xet]" "safetensors>=0.4.5" "pyarrow" "datasets" "accelerate>=1.2.0" "einops" "tiktoken"
-  python3 -m pip install --no-deps --upgrade "transformers>=5.26.0" "fla-core" "flash-linear-attention" || true
+  echo "[$(date -u '+%FT%TZ')] CUDA 12.x detected -> preserving pre-installed torch+cu128 (native PyTorch BatchedLoopedKVGenerator)"
+  uv pip install --python /usr/bin/python3 --system --break-system-packages --no-deps "transformers>=5.26.0" "fla-core" "flash-linear-attention" "xgrammar" "tiktoken"
+  uv pip install --python /usr/bin/python3 --system --break-system-packages "huggingface_hub[hf_xet]" "safetensors>=0.4.5" "pyarrow" "datasets" "accelerate>=1.2.0" "einops" "tokenizers>=0.23.0" "kernels" "regex" "requests" "apache-tvm-ffi" "sentencepiece" "protobuf" "typer"
 fi
 cd /workspace/looped-qwen4-35b
 python3 -m pip install --no-deps -e .
-python3 -c "import torch, vllm, transformers, tiktoken, xgrammar; from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextModel; assert torch.cuda.is_available(), 'CUDA unavailable!'; print('ENV OK torch=', torch.__version__, 'vllm=', vllm.__version__, 'transformers=', transformers.__version__, 'gpu=', torch.cuda.get_device_name(0), 'vram_gb=', round(torch.cuda.get_device_properties(0).total_memory/1e9, 1))"
+python3 -c "import torch, transformers, tiktoken, xgrammar; from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextModel; assert torch.cuda.is_available(), 'CUDA unavailable!'; print('ENV OK torch=', torch.__version__, 'cuda=', torch.version.cuda, 'transformers=', transformers.__version__, 'gpu=', torch.cuda.get_device_name(0), 'vram_gb=', round(torch.cuda.get_device_properties(0).total_memory/1e9, 1))"
 echo "[$(date -u '+%FT%TZ')] Starting full 7-phase pipeline..."
 python3 -u scripts/run_qwen4_35b_full_on_pod.py \
   --repo-dir /workspace/looped-qwen4-35b \
