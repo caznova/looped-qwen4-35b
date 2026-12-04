@@ -105,8 +105,15 @@ FAMILY_SPECS: Dict[str, LoopedModelFamilySpec] = {
         vllm_modules=(
             "vllm.models.qwen4_moe",
             "vllm.model_executor.models.qwen4_moe",
+            "vllm.models.qwen4_exp",
+            "vllm.model_executor.models.qwen4_exp",
         ),
-        decoder_layer_names=("Qwen4MoeDecoderLayer", "Qwen4MoeTextDecoderLayer"),
+        decoder_layer_names=(
+            "Qwen4MoeDecoderLayer",
+            "Qwen4MoeTextDecoderLayer",
+            "Qwen4ExpDecoderLayer",
+            "Qwen4ExpTextDecoderLayer",
+        ),
         ignore_missing_attr="_QWEN4_MOE_IGNORED_MISSING_SUFFIXES",
         default_q_out_mult=2,  # Qwen4-35B-A3B uses the same gated-attention hybrid; module shapes win anyway
     ),
@@ -1245,12 +1252,20 @@ def _define_looped_classes(family: str):
             print(f"[vllm_looped_qwen4_exp:{family}] vLLM base unavailable ({exc!r}); looped classes stay None", flush=True)
         return None, None
 
-    BaseCausalLM = getattr(vllm_mod, f"{spec.class_prefix}ForCausalLM", None) or getattr(
-        vllm_mod, f"{spec.class_prefix}ForCausalLMBase", None
+    BaseCausalLM = (
+        getattr(vllm_mod, f"{spec.class_prefix}ForCausalLM", None)
+        or getattr(vllm_mod, f"{spec.class_prefix}ForCausalLMBase", None)
+        or getattr(vllm_mod, "Qwen4ExpForCausalLM", None)
     )
-    BaseCondGen = getattr(vllm_mod, f"{spec.class_prefix}ForConditionalGeneration", None)
+    BaseCondGen = (
+        getattr(vllm_mod, f"{spec.class_prefix}ForConditionalGeneration", None)
+        or getattr(vllm_mod, "Qwen4ExpForConditionalGeneration", None)
+    )
     DecoderLayerCls = _find_decoder_layer_cls(vllm_mod, spec.decoder_layer_names)
-    ignored_missing_suffixes = getattr(vllm_mod, spec.ignore_missing_attr, None)
+    ignored_missing_suffixes = (
+        getattr(vllm_mod, spec.ignore_missing_attr, None)
+        or getattr(vllm_mod, "_QWEN4_EXP_IGNORED_MISSING_SUFFIXES", None)
+    )
     if BaseCausalLM is None or DecoderLayerCls is None:
         return None, None
 
@@ -1596,7 +1611,7 @@ def _define_looped_classes(family: str):
         return self.loop_controller.reload_loop_adapter_inplace(ckpt_or_tensors, num_passes=num_passes, cd_omega=cd_omega)
 
     base_mapper = getattr(BaseCausalLM, "hf_to_vllm_mapper", None)
-    if family == "qwen4_exp" or base_mapper is None:
+    if family in ("qwen4_exp", "qwen4_moe") or base_mapper is None:
         causal_mapper = WeightsMapper(
             orig_to_new_prefix={
                 "model.language_model.": "model.",

@@ -81,6 +81,7 @@ def _alias_architecture_collections(base: str, looped: str) -> None:
         "vllm.model_executor.models.config",
         "vllm.config.engram",
         "vllm.config.speculative",
+        "vllm.config.vllm",
         "vllm.config",
     ):
         try:
@@ -138,8 +139,28 @@ def register_vllm_looped_qwen4_exp() -> None:
 
     for looped_causal, looped_cond, base_causal, base_cond in registered:
         # Register vLLM V1 hybrid-cache & PLE CPU-offload mappings for the Looped twins of each base family.
+        # In vLLM 0.34.x, native config maps only know `Qwen4ExpFor*`, so mirror from `Qwen4ExpFor*` as fallback too.
         _alias_architecture_collections(base_causal, looped_causal)
+        _alias_architecture_collections("Qwen4ExpForCausalLM", looped_causal)
+        _alias_architecture_collections("Qwen4ExpForCausalLM", base_causal)
         _alias_architecture_collections(base_cond, looped_cond)
+        _alias_architecture_collections("Qwen4ExpForConditionalGeneration", looped_cond)
+        _alias_architecture_collections("Qwen4ExpForCausalLM", base_cond)
+
+    # In vLLM 0.34.x, `Qwen4MoeFor{CausalLM,ConditionalGeneration}` has no native built-in entry (and vLLM's
+    # Transformers multimodal fallback crashes on `Qwen4VLProcessor`). Always map `Qwen4MoeFor*` onto text-only
+    # `LoopedQwen4MoeForCausalLM` (which runs bit-exact stock `T=1` when `VLLM_LOOPED_CKPT` is unset, and full
+    # Looped `T=1/2/3` when `VLLM_LOOPED_CKPT` is set) unless native `Qwen4MoeForCausalLM` is built into vLLM.
+    try:
+        from vllm.model_executor.models.registry import _VLLM_MODELS
+
+        has_native_qwen4_moe = "Qwen4MoeForCausalLM" in _VLLM_MODELS
+    except Exception:
+        has_native_qwen4_moe = True
+    if not has_native_qwen4_moe and _looped_class_ref("LoopedQwen4MoeForCausalLM"):
+        moe_causal_ref = "vllm_looped_qwen4_exp.modeling_looped_qwen4_exp:LoopedQwen4MoeForCausalLM"
+        ModelRegistry.register_model("Qwen4MoeForCausalLM", moe_causal_ref)
+        ModelRegistry.register_model("Qwen4MoeForConditionalGeneration", moe_causal_ref)
 
     # When VLLM_LOOPED_CKPT is active, optionally alias the STOCK Qwen4Exp / Qwen4Moe architectures so
     # `vllm serve Qwen/Qwen3.8-Flash-Next-FP8` / `vllm serve OpenUncensored/Qwen4-35B-A3B-Uncensored` work directly
@@ -150,7 +171,9 @@ def register_vllm_looped_qwen4_exp() -> None:
             if (not allow or base_causal in allow) and _looped_class_ref(looped_causal):
                 ModelRegistry.register_model(base_causal, f"vllm_looped_qwen4_exp.modeling_looped_qwen4_exp:{looped_causal}")
             if (not allow or base_cond in allow) and _looped_class_ref(looped_cond):
-                ModelRegistry.register_model(base_cond, f"vllm_looped_qwen4_exp.modeling_looped_qwen4_exp:{looped_cond}")
+                # Keep `Qwen4MoeForConditionalGeneration` routed to text-only `LoopedQwen4MoeForCausalLM` when vLLM lacks native Qwen4Moe VL
+                target_cond = looped_causal if (base_cond == "Qwen4MoeForConditionalGeneration" and not has_native_qwen4_moe) else looped_cond
+                ModelRegistry.register_model(base_cond, f"vllm_looped_qwen4_exp.modeling_looped_qwen4_exp:{target_cond}")
 
 def register() -> None:
     """Entry point for `vllm.general_plugins`."""
