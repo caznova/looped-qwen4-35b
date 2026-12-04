@@ -447,7 +447,7 @@ def cmd_deploy(args: argparse.Namespace) -> None:
 set -euo pipefail
 exec >> /workspace/run_out/bootstrap.log 2>&1
 echo "[$(date -u '+%FT%TZ')] Installing Python dependencies for Qwen4-35B-A3B..."
-export HF_XET_HIGH_PERFORMANCE=1
+export HF_HUB_DISABLE_XET=1
 export PIP_NO_INPUT=1
 export PIP_BREAK_SYSTEM_PACKAGES=1
 CUDA_MAJ=$(nvidia-smi | sed -n 's/.*CUDA Version: \\([0-9]*\\)\\..*/\\1/p' | head -n1)

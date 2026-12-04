@@ -749,16 +749,26 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 _log("[Phase 0] DRY RUN: download model & prepare prompts", log_path)
             else:
                 _run_cmd(["nvidia-smi"], cwd=repo_dir, log_path=log_path)
-                if not (model_dir / "config.json").is_file():
-                    os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+                if not (model_dir / ".download_complete").is_file():
+                    os.environ["HF_HUB_DISABLE_XET"] = "1"
+                    os.environ.pop("HF_XET_HIGH_PERFORMANCE", None)
                     from huggingface_hub import snapshot_download
 
-                    _log(f"[Phase 0] Downloading {args.base_model} -> {model_dir}", log_path)
+                    _log(f"[Phase 0] Downloading {args.base_model} -> {model_dir} (HF_HUB_DISABLE_XET=1, max_workers=16)", log_path)
                     snapshot_download(
                         repo_id=args.base_model,
                         local_dir=str(model_dir),
                         ignore_patterns=["*.gguf"],
+                        max_workers=16,
                     )
+                    idx_path = model_dir / "model.safetensors.index.json"
+                    if idx_path.is_file():
+                        idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
+                        shards = sorted(set((idx_data.get("weight_map") or {}).values()))
+                        missing = [s for s in shards if not (model_dir / s).is_file() or (model_dir / s).stat().st_size == 0]
+                        if missing:
+                            raise RuntimeError(f"Incomplete model download; missing shards: {missing[:5]}")
+                    (model_dir / ".download_complete").write_text(_now() + "\n", encoding="utf-8")
                 if not (prompts_dir / "train_prompts_stage1.jsonl").is_file():
                     _run_cmd(
                         [sys.executable, "scripts/prepare_qwen4_35b_prompts.py", "--out-dir", str(prompts_dir)],
