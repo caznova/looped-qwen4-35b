@@ -51,6 +51,9 @@ from produce_fp8_anchors import compute_think_token_mask  # noqa: E402
 from studio_qwen4_runner import build_messages, grade_item  # noqa: E402
 
 
+SINGLE_GPU_MIN_VRAM_GIB = 115.0
+
+
 def chunked_sequence_logprob(
     hidden_states: torch.Tensor,  # [1, L, D]
     lm_head_weight: torch.Tensor,  # [V, D]
@@ -318,6 +321,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--lam-stop", type=float, default=0.10)
     ap.add_argument("--save-every", type=int, default=20)
     ap.add_argument("--seed", type=int, default=42)
+    sg = ap.add_mutually_exclusive_group()
+    sg.add_argument("--single-gpu", dest="single_gpu", action="store_const", const="on", default="auto",
+                    help="Allow 1-GPU mode (default 'auto': enabled when 1 GPU has >=115 GiB VRAM)")
+    sg.add_argument("--no-single-gpu", dest="single_gpu", action="store_const", const="off",
+                    help="Require 2 GPUs")
     args = ap.parse_args(argv)
     preset = get_preset(args.preset if args.preset else detect_preset_from_model(args.model_path))
     args.preset = preset.name
@@ -368,22 +376,41 @@ def build_loop_config(args: argparse.Namespace, pipe_lm: Any) -> LoopNextConfig:
     d.setdefault("delta_rms_match", preset.delta_rms_match)
     return LoopNextConfig(**d)
 
+def resolve_rlvr_devices(device_count: int, vram_gib_0: float, *, allow_single_gpu: bool = True) -> Tuple[str, str]:
+    """Pick `(dev0, dev1)` for the pipeline: 2+ GPUs split; 1 GPU with >=115 GiB (H200/B200) co-locates both."""
+    if device_count >= 2:
+        return "cuda:0", "cuda:1"
+    if device_count == 1 and allow_single_gpu and vram_gib_0 >= SINGLE_GPU_MIN_VRAM_GIB:
+        return "cuda:0", "cuda:0"
+    if device_count == 1 and not allow_single_gpu:
+        raise RuntimeError(
+            "Stage 2 RLVR needs 2 GPUs, and single-GPU mode is disabled (--no-single-gpu). "
+            f"Drop --no-single-gpu to run on one GPU with >= {SINGLE_GPU_MIN_VRAM_GIB:.0f} GiB VRAM."
+        )
+    raise RuntimeError(
+        f"Stage 2 RLVR requires either 2 GPUs or a single GPU with >= {SINGLE_GPU_MIN_VRAM_GIB:.0f} GiB VRAM "
+        f"(e.g. 1x H200 141 GB); found device_count={device_count}, vram_gib_0={vram_gib_0:.1f}."
+    )
+
+
 def main(argv: Optional[Sequence[str]] = None) -> None:
     args = parse_args(argv)
-    if torch.cuda.device_count() < 2:
-        raise RuntimeError(f"Stage 2 Co-Resident RLVR requires 2 GPUs (cuda:0 L0..{args.split_layer - 1} + cuda:1 L{args.split_layer}..)!")
+    n_gpu = torch.cuda.device_count()
+    vram0 = torch.cuda.get_device_properties(0).total_memory / 2**30 if n_gpu >= 1 else 0.0
+    dev0, dev1 = resolve_rlvr_devices(n_gpu, vram0, allow_single_gpu=(args.single_gpu != "off"))
+    print(f"[rlvr-init] devices dev0={dev0} dev1={dev1} (gpus={n_gpu}, vram0={vram0:.1f} GiB)", flush=True)
 
     random.seed(args.seed)
     torch.manual_seed(args.seed)
 
     from transformers import AutoTokenizer
 
-    tok = AutoTokenizer.from_pretrained(args.model_path)
+    tok = AutoTokenizer.from_pretrained(args.model_path, trust_remote_code=True)
     pipe_lm = load_qwen4_fp8_pipeline_2gpu(
         args.model_path,
         split_layer=int(args.split_layer),
-        dev0="cuda:0",
-        dev1="cuda:1",
+        dev0=dev0,
+        dev1=dev1,
         ple_device="cpu",
         compute_dtype=torch.bfloat16,
     )
