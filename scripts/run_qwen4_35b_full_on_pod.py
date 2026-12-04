@@ -473,7 +473,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             else:
                 _run_cmd(["nvidia-smi"], cwd=repo_dir, log_path=log_path)
                 if not (model_dir / "config.json").is_file():
-                    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+                    os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
                     from huggingface_hub import snapshot_download
 
                     _log(f"[Phase 0] Downloading {args.base_model} -> {model_dir}", log_path)

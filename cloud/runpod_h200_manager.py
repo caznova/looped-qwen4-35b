@@ -90,6 +90,8 @@ def build_deploy_mutation(
     container_disk_gb: int,
     min_ram_gb: int,
     pub_key: str,
+    allowed_cuda_versions: Optional[Sequence[str]] = ("13.0", "13.1"),
+    min_download: int = 500,
 ) -> Tuple[str, Dict[str, Any]]:
     query = """
     mutation DeployPod($input: PodFindAndDeployOnDemandInput!) {
@@ -104,26 +106,28 @@ def build_deploy_mutation(
       }
     }
     """
-    variables = {
-        "input": {
-            "cloudType": cloud_type,
-            "gpuCount": 1,
-            "volumeInGb": 0,
-            "containerDiskInGb": int(container_disk_gb),
-            "minVcpuCount": 8,
-            "minMemoryInGb": int(min_ram_gb),
-            "gpuTypeId": gpu_type_id,
-            "name": name,
-            "imageName": image_name,
-            "dockerArgs": "",
-            "ports": "22/tcp",
-            "volumeMountPath": "/workspace",
-            "env": [
-                {"key": "PUBLIC_KEY", "value": pub_key.strip()},
-                {"key": "HF_HUB_ENABLE_HF_TRANSFER", "value": "1"},
-            ],
-        }
+    inp: Dict[str, Any] = {
+        "cloudType": cloud_type,
+        "gpuCount": 1,
+        "volumeInGb": 0,
+        "containerDiskInGb": int(container_disk_gb),
+        "minVcpuCount": 8,
+        "minMemoryInGb": int(min_ram_gb),
+        "minDownload": int(min_download),
+        "gpuTypeId": gpu_type_id,
+        "name": name,
+        "imageName": image_name,
+        "dockerArgs": "",
+        "ports": "22/tcp",
+        "volumeMountPath": "/workspace",
+        "env": [
+            {"key": "PUBLIC_KEY", "value": pub_key.strip()},
+            {"key": "HF_XET_HIGH_PERFORMANCE", "value": "1"},
+        ],
     }
+    if allowed_cuda_versions:
+        inp["allowedCudaVersions"] = list(allowed_cuda_versions)
+    variables = {"input": inp}
     return query, variables
 
 
@@ -252,58 +256,123 @@ def _sync_artifacts(receipt: Dict[str, Any], local_out: Path, privkey: Path) -> 
     return verify_mlx_sidecar_digests(local_out)
 
 
+def _preflight_pod_cuda_and_bandwidth(host: str, port: int, privkey: Path, kh: Path, min_mb_s: float = 15.0) -> Tuple[bool, str]:
+    """Verify host driver supports CUDA >= 13.0 AND Hugging Face CDN download speed >= min_mb_s."""
+    cmd = (
+        "drv=$(nvidia-smi | sed -n 's/.*CUDA Version: \\([0-9.]*\\).*/\\1/p' | head -n1); "
+        "spd=$(curl -L --max-time 6 -o /dev/null -w '%{speed_download}' "
+        "'https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored/resolve/main/model-00001-of-00033.safetensors' 2>/dev/null || echo 0); "
+        "printf 'CUDA=%s SPEED=%s\\n' \"$drv\" \"$spd\""
+    )
+    r = _ssh_run(host, port, cmd, privkey, kh, check=False, timeout=30)
+    out = (r.stdout or "").strip()
+    m_c = re.search(r"CUDA=([0-9]+)\.([0-9]+)", out)
+    m_s = re.search(r"SPEED=([0-9.]+)", out)
+    cuda_ver = (int(m_c.group(1)), int(m_c.group(2))) if m_c else (0, 0)
+    speed_mb = (float(m_s.group(1)) / 1e6) if m_s else 0.0
+    ok = cuda_ver >= (13, 0) and speed_mb >= min_mb_s
+    return ok, f"cuda={cuda_ver[0]}.{cuda_ver[1]} hf_speed={speed_mb:.1f}MB/s ({out})"
+
+
 def cmd_deploy(args: argparse.Namespace) -> None:
     api_key = load_runpod_api_key(Path(args.remote_cred))
     pub_key = Path(args.pubkey).read_text(encoding="utf-8").strip()
     privkey = Path(args.privkey)
 
-    clouds = ["COMMUNITY", "SECURE"] if args.allow_secure_fallback else [args.cloud_type]
+    candidates: List[Tuple[str, str]]
+    if args.allow_secure_fallback:
+        candidates = [
+            (args.gpu_type, "COMMUNITY"),
+            ("NVIDIA H200 NVL", "SECURE"),
+            (args.gpu_type, "SECURE"),
+        ]
+    else:
+        candidates = [(args.gpu_type, args.cloud_type)]
+
     pod = None
     chosen_cloud = None
-    last_err = None
-    for cl in clouds:
+    chosen_gpu = None
+    host = ""
+    port = 0
+    kh = REPO_ROOT / "cloud" / "known_hosts.d" / "tmp"
+    last_err: Any = None
+    for gpu_cand, cl in candidates:
         q, v = build_deploy_mutation(
             name=args.name,
-            gpu_type_id=args.gpu_type,
+            gpu_type_id=gpu_cand,
             cloud_type=cl,
             image_name=args.image,
             container_disk_gb=args.disk_gb,
             min_ram_gb=args.min_ram_gb,
             pub_key=pub_key,
+            allowed_cuda_versions=("13.0", "13.1"),
+            min_download=500,
         )
         try:
             data = gql_request(q, v, api_key)
-            pod = data.get("podFindAndDeployOnDemand")
-            if pod and pod.get("id"):
-                chosen_cloud = cl
-                break
+            cand_pod = data.get("podFindAndDeployOnDemand")
+            if not cand_pod or not cand_pod.get("id"):
+                continue
         except Exception as exc:
             last_err = exc
-            print(f"[deploy] {cl} unavailable: {exc}", flush=True)
+            print(f"[deploy] {gpu_cand} ({cl}) unavailable: {exc}", flush=True)
+            continue
+
+        pid = cand_pod["id"]
+        c_hr = float(cand_pod.get("costPerHr") or 0.0)
+        print(f"[deploy] Provisioned candidate pod {pid} ({gpu_cand}, {cl}, ${c_hr:.2f}/hr); checking SSH + preflight...", flush=True)
+        endpoint = None
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 300.0:
+            cur = _get_pod(pid, api_key)
+            if cur:
+                endpoint = extract_ssh_endpoint(cur)
+                if endpoint:
+                    break
+            time.sleep(5.0)
+        if not endpoint:
+            print(f"[deploy] Candidate {pid} had no SSH port; terminating...", flush=True)
+            tq, tv = build_terminate_mutation(pid)
+            gql_request(tq, tv, api_key)
+            continue
+        h_cand, p_cand = endpoint
+        kh_cand = REPO_ROOT / "cloud" / "known_hosts.d" / pid
+        t_ssh = time.monotonic()
+        ssh_ok = False
+        while time.monotonic() - t_ssh < 180.0:
+            r = _ssh_run(h_cand, p_cand, "echo READY", privkey, kh_cand, check=False, timeout=20)
+            if r.returncode == 0 and "READY" in r.stdout:
+                ssh_ok = True
+                break
+            time.sleep(4.0)
+        if not ssh_ok:
+            print(f"[deploy] Candidate {pid} SSH timeout; terminating...", flush=True)
+            tq, tv = build_terminate_mutation(pid)
+            gql_request(tq, tv, api_key)
+            continue
+        pf_ok, pf_info = _preflight_pod_cuda_and_bandwidth(h_cand, p_cand, privkey, kh_cand, min_mb_s=15.0)
+        print(f"[deploy] Candidate {pid} preflight: ok={pf_ok} {pf_info}", flush=True)
+        if not pf_ok:
+            print(f"[deploy] Rejecting slow/old-CUDA pod {pid}; terminating immediately...", flush=True)
+            tq, tv = build_terminate_mutation(pid)
+            gql_request(tq, tv, api_key)
+            last_err = RuntimeError(f"Preflight rejected {pid}: {pf_info}")
+            continue
+        pod = cand_pod
+        chosen_cloud = cl
+        chosen_gpu = gpu_cand
+        host, port, kh = h_cand, p_cand, kh_cand
+        break
+
     if not pod or not pod.get("id"):
-        raise RuntimeError(f"Failed to provision {args.gpu_type}: {last_err}")
+        raise RuntimeError(f"Failed to provision healthy CUDA 13.0+ fast-network H200 pod: {last_err}")
 
     pod_id = pod["id"]
     cost_hr = float(pod.get("costPerHr") or 0.0)
-    print(f"[deploy] Provisioned pod {pod_id} ({args.gpu_type}, {chosen_cloud}, ${cost_hr:.2f}/hr)", flush=True)
-
-    # Wait for public SSH port
-    endpoint = None
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < 360.0:
-        cur = _get_pod(pod_id, api_key)
-        if cur:
-            endpoint = extract_ssh_endpoint(cur)
-            if endpoint:
-                break
-        time.sleep(5.0)
-    if not endpoint:
-        raise RuntimeError(f"Pod {pod_id} did not expose public SSH port within 360s")
-    host, port = endpoint
     receipt = {
         "pod_id": pod_id,
         "name": args.name,
-        "gpu_type": args.gpu_type,
+        "gpu_type": chosen_gpu or args.gpu_type,
         "cloud_type": chosen_cloud,
         "cost_per_hr": cost_hr,
         "host": host,
@@ -314,18 +383,7 @@ def cmd_deploy(args: argparse.Namespace) -> None:
     receipt_path = Path(args.receipt)
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-    print(f"[deploy] SSH endpoint {host}:{port} saved to {receipt_path}", flush=True)
-
-    # Wait for SSH daemon readiness
-    kh = REPO_ROOT / "cloud" / "known_hosts.d" / pod_id
-    t_ssh = time.monotonic()
-    while time.monotonic() - t_ssh < 240.0:
-        r = _ssh_run(host, port, "echo READY", privkey, kh, check=False, timeout=20)
-        if r.returncode == 0 and "READY" in r.stdout:
-            break
-        time.sleep(4.0)
-    else:
-        raise RuntimeError(f"SSH never became ready at {host}:{port}")
+    print(f"[deploy] Verified pod {pod_id} ({chosen_gpu}, {chosen_cloud}, ${cost_hr:.2f}/hr) at {host}:{port}", flush=True)
 
     # Sync repository + pre-built local prompts (excluding heavy/local dirs)
     _ssh_run(host, port, "mkdir -p /workspace/looped-qwen4-35b /workspace/run_out/prompts", privkey, kh)
@@ -390,16 +448,20 @@ def cmd_deploy(args: argparse.Namespace) -> None:
 set -euo pipefail
 exec >> /workspace/run_out/bootstrap.log 2>&1
 echo "[$(date -u '+%FT%TZ')] Installing Python dependencies for Qwen4-35B-A3B..."
-export HF_HUB_ENABLE_HF_TRANSFER=1
+export HF_XET_HIGH_PERFORMANCE=1
 export PIP_NO_INPUT=1
 export PIP_BREAK_SYSTEM_PACKAGES=1
-python3 -m pip install --upgrade pip
-python3 -m pip install --extra-index-url https://wheels.vllm.ai/0.34.0/cu128 "vllm==0.34.0" || python3 -m pip install --extra-index-url https://wheels.vllm.ai/0.34.0/cu130 "vllm==0.34.0" || python3 -m pip install --upgrade "vllm>=0.34.0" || true
-python3 -m pip install --upgrade "transformers>=5.26.0" "safetensors>=0.4.5" "huggingface-hub>=0.26.0" "hf-transfer>=0.1.8" "pyarrow" "datasets" "accelerate>=1.2.0" "einops" "tiktoken" "xgrammar"
-python3 -m pip install --upgrade "flash-linear-attention" || true
+if command -v uv >/dev/null 2>&1; then
+  uv pip install --python /usr/bin/python3 --system --break-system-packages --extra-index-url https://wheels.vllm.ai/0.34.0/cu130 "vllm==0.34.0" "huggingface_hub[hf_xet]" "safetensors>=0.4.5" "pyarrow" "datasets" "accelerate>=1.2.0" "einops" "tiktoken"
+  uv pip install --python /usr/bin/python3 --system --break-system-packages --no-deps "transformers>=5.26.0" "fla-core" "flash-linear-attention" || python3 -m pip install --no-deps --upgrade "transformers>=5.26.0" "fla-core" "flash-linear-attention" || true
+else
+  python3 -m pip install --upgrade pip
+  python3 -m pip install --extra-index-url https://wheels.vllm.ai/0.34.0/cu130 "vllm==0.34.0" "huggingface_hub[hf_xet]" "safetensors>=0.4.5" "pyarrow" "datasets" "accelerate>=1.2.0" "einops" "tiktoken"
+  python3 -m pip install --no-deps --upgrade "transformers>=5.26.0" "fla-core" "flash-linear-attention" || true
+fi
 cd /workspace/looped-qwen4-35b
 python3 -m pip install --no-deps -e .
-python3 -c "import torch, transformers, tiktoken, xgrammar; from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextModel; print('ENV OK torch=', torch.__version__, 'transformers=', transformers.__version__, 'cuda=', torch.cuda.is_available(), 'vram_gb=', round(torch.cuda.get_device_properties(0).total_memory/1e9, 1) if torch.cuda.is_available() else 0)"
+python3 -c "import torch, vllm, transformers, tiktoken, xgrammar; from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextModel; assert torch.cuda.is_available(), 'CUDA unavailable!'; print('ENV OK torch=', torch.__version__, 'vllm=', vllm.__version__, 'transformers=', transformers.__version__, 'gpu=', torch.cuda.get_device_name(0), 'vram_gb=', round(torch.cuda.get_device_properties(0).total_memory/1e9, 1))"
 echo "[$(date -u '+%FT%TZ')] Starting full 7-phase pipeline..."
 python3 -u scripts/run_qwen4_35b_full_on_pod.py \
   --repo-dir /workspace/looped-qwen4-35b \
