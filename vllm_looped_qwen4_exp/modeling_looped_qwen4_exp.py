@@ -1571,6 +1571,16 @@ def _define_looped_classes(family: str):
                 cd_omega=ctrl.rcfg.loop_cd_omega,
             )
             owner._loop_weights_bound = True
+        # Zero-init and mark synthetic CuBLAS alignment padding shards (`input_mix_weight_down_block_inject.weight.2`)
+        # created when `(hc_lowrank + hc_count) % 16 != 0` (e.g. Qwen4-35B-A3B `hc_lowrank=64, hc_count=4 -> pad_size=12`).
+        for mod_name, mod in owner.named_modules():
+            pad_sz = int(getattr(mod, "pad_size", 0) or 0)
+            proj = getattr(mod, "input_mix_weight_down_block_inject", None)
+            if pad_sz > 0 and proj is not None and hasattr(proj, "weight"):
+                with torch.no_grad():
+                    proj.weight.data[-pad_sz:].zero_()
+                pfx = f"{mod_name}.input_mix_weight_down_block_inject.weight" if mod_name else "input_mix_weight_down_block_inject.weight"
+                loaded.add(f"{pfx}.2")
         for name, _ in owner.named_parameters():
             if name not in loaded:
                 cand = (
