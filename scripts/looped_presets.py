@@ -221,7 +221,9 @@ def resolve_mlx_serving_args(
         stock_t1 = True
     return preset, stock_t1
 
-def format_mixer_layers(layers: Sequence[int]) -> str:
+def format_mixer_layers(layers: Union[str, Sequence[int]]) -> str:
+    if isinstance(layers, str):
+        layers = parse_mixer_layers(layers)
     return ",".join(str(int(x)) for x in layers)
 
 def parse_mixer_layers(raw: str) -> Tuple[int, ...]:
