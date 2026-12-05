@@ -1,0 +1,18 @@
+{
+  "name": "looped_qwen4_moe",
+  "title": "Looped Qwen4-35B-A3B MoE",
+  "kind": "model",
+  "version": "0.1.0",
+  "summary": "Recurrent-depth Looped Qwen4-35B-A3B MoE (qwen4_moe, 40L -> 72L @ T=3) with 4-stream Hyper-Connections, on-demand 5-bit PLE n-gram table, v4 Open-Channel mixers, per-pass BF16 LoRAs, and auto-Thai LoopCD gating.",
+  "models": [
+    "Chungulus/Qwen4-35B-A3B-Uncensored-MLX-5bit + loop_adapter_mlx.safetensors (mlx_rlvr_t3)"
+  ],
+  "requires_mlx_serve": ">=26.11.3",
+  "fixture": "kit",
+  "test_step": "test",
+  "maintainers": [
+    "caznova"
+  ],
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/jasontitus/loopedqwen-next"
+}

@@ -1,0 +1,37 @@
+{
+  "format": "mlx_serve_looped_qwen4_extra_svd_v1",
+  "sha256": "7e24e47da3a7c0f4485393970ea334c82c649aa46fa8872e791b6c2b9dff1460",
+  "dtype": "bfloat16",
+  "max_rank": 32,
+  "max_rank_actual": 29,
+  "core_start": 12,
+  "core_end": 28,
+  "core_damp": 0.707107,
+  "total_projections": 191,
+  "merged_multi_projections": 0,
+  "single_projections": 191,
+  "tensor_count": 382,
+  "size_mb": 44.89,
+  "min_energy_retained": 1.0,
+  "mean_energy_retained": 1.0,
+  "adapters": [
+    {
+      "name": "multilingual_fix",
+      "dir": "/Users/acaz/looped-qwen4-35b/hf_loras/multilingual_fix",
+      "weight": 1.0,
+      "r": 29,
+      "lora_alpha": 29.0,
+      "peft_scale": 1.0,
+      "num_pairs": 1
+    },
+    {
+      "name": "pi_agent_kldpop",
+      "dir": "/Users/acaz/looped-qwen4-35b/hf_loras/pi_agent_kldpop",
+      "weight": 0.85,
+      "r": 16,
+      "lora_alpha": 16.0,
+      "peft_scale": 1.0,
+      "num_pairs": 190
+    }
+  ]
+}

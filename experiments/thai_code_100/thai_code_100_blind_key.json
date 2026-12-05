@@ -1,0 +1,402 @@
+{
+  "th-alevel-math-00": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-alevel-math-01": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-alevel-math-02": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-alevel-math-03": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-alevel-math-04": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-alevel-math-05": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-alevel-sci-00": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-alevel-sci-01": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-alevel-sci-02": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-alevel-sci-03": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-alevel-sci-04": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-alevel-sci-05": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-alevel-thai-00": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-alevel-thai-01": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-alevel-thai-02": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-alevel-thai-03": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-alevel-soc-00": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-alevel-soc-01": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-alevel-soc-02": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-alevel-soc-03": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-tpat1-quant-00": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-tpat1-quant-01": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-tpat1-quant-02": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-tpat1-quant-03": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-tpat1-quant-04": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-tpat1-quant-05": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-tpat1-quant-06": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-tpat1-quant-07": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-tgat2-00": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-tgat2-01": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-tgat2-02": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-tgat2-03": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-tgat2-04": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-tgat2-05": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-tgat2-06": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-ic-00": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-ic-01": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-ic-02": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-ic-03": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-ic-04": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-mgsm-00": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-mgsm-01": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-mgsm-02": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-mgsm-03": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-mgsm-04": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-mgsm-05": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-mgsm-06": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-mgsm-07": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "th-mgsm-08": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "th-mgsm-09": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "code-bcb-bigcodebench-19": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-bcb-bigcodebench-310": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-bcb-bigcodebench-368": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "code-bcb-bigcodebench-454": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-bcb-bigcodebench-592": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-bcb-bigcodebench-594": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-bcb-bigcodebench-720": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-bcb-bigcodebench-765": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "code-bcb-bigcodebench-771": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "code-bcb-bigcodebench-777": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-bcb-bigcodebench-800": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-bcb-bigcodebench-854": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "code-bcb-bigcodebench-857": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-bcb-bigcodebench-906": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "code-bcb-bigcodebench-928": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-bcb-bigcodebench-963": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-bcb-bigcodebench-988": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-he-068": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "code-he-081": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "code-he-078": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "code-he-067": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-he-032": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-he-087": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "code-he-072": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-he-095": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-he-041": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-he-074": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "code-he-099": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "code-he-094": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "code-he-010": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-he-088": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-he-038": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "code-he-079": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-he-086": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-he-017": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "code-he-069": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-he-040": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-mbpp-100": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "code-mbpp-468": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "code-mbpp-771": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-mbpp-129": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "code-mbpp-245": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-mbpp-721": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "code-mbpp-306": {
+    "X": "looped_t3",
+    "Y": "stock_t1"
+  },
+  "code-mbpp-751": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-mbpp-71": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-mbpp-622": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-mbpp-428": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-mbpp-603": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  },
+  "code-mbpp-733": {
+    "X": "stock_t1",
+    "Y": "looped_t3"
+  }
+}

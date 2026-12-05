@@ -25,3 +25,5 @@ cloud/sft_active_pod_id
 *.key
 .worktrees/
 cloud/active_h200_pod.json
+
+cloud/active_h200_pod_v2.json

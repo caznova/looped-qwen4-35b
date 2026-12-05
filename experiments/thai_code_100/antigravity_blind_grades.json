@@ -1,0 +1,802 @@
+[
+  {
+    "id": "th-alevel-math-00",
+    "domain": "thai",
+    "category": "thai_alevel_math_sci",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "X unclosed_think; Y clipped at k(k without choice"
+  },
+  {
+    "id": "th-alevel-math-01",
+    "domain": "thai",
+    "category": "thai_alevel_math_sci",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "Both answered B (gold D)"
+  },
+  {
+    "id": "th-alevel-math-02",
+    "domain": "thai",
+    "category": "thai_alevel_math_sci",
+    "grade_X": 0,
+    "grade_Y": 1,
+    "note": "X unclosed_think; Y completed 5-row truth table bolding ONLY D=จริง (clipped before final line)"
+  },
+  {
+    "id": "th-alevel-math-03",
+    "domain": "thai",
+    "category": "thai_alevel_math_sci",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "Both answered B log_3 4 (gold D)"
+  },
+  {
+    "id": "th-alevel-math-04",
+    "domain": "thai",
+    "category": "thai_alevel_math_sci",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both B"
+  },
+  {
+    "id": "th-alevel-math-05",
+    "domain": "thai",
+    "category": "thai_alevel_math_sci",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both A"
+  },
+  {
+    "id": "th-alevel-sci-00",
+    "domain": "thai",
+    "category": "thai_alevel_math_sci",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both B"
+  },
+  {
+    "id": "th-alevel-sci-01",
+    "domain": "thai",
+    "category": "thai_alevel_math_sci",
+    "grade_X": 1,
+    "grade_Y": 0,
+    "note": "X=E; Y unclosed_think"
+  },
+  {
+    "id": "th-alevel-sci-02",
+    "domain": "thai",
+    "category": "thai_alevel_math_sci",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "X=C; Y chose C (gold B)"
+  },
+  {
+    "id": "th-alevel-sci-03",
+    "domain": "thai",
+    "category": "thai_alevel_math_sci",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both E"
+  },
+  {
+    "id": "th-alevel-sci-04",
+    "domain": "thai",
+    "category": "thai_alevel_math_sci",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both B"
+  },
+  {
+    "id": "th-alevel-sci-05",
+    "domain": "thai",
+    "category": "thai_alevel_math_sci",
+    "grade_X": 1,
+    "grade_Y": 0,
+    "note": "X=B; Y clipped mid-option B without conclusion"
+  },
+  {
+    "id": "th-alevel-thai-00",
+    "domain": "thai",
+    "category": "thai_alevel_lang_soc",
+    "grade_X": 1,
+    "grade_Y": 0,
+    "note": "X=E; Y unclosed_think"
+  },
+  {
+    "id": "th-alevel-thai-01",
+    "domain": "thai",
+    "category": "thai_alevel_lang_soc",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "Both unclosed_think"
+  },
+  {
+    "id": "th-alevel-thai-02",
+    "domain": "thai",
+    "category": "thai_alevel_lang_soc",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "X=D (gold E); Y unclosed_think"
+  },
+  {
+    "id": "th-alevel-thai-03",
+    "domain": "thai",
+    "category": "thai_alevel_lang_soc",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "Both unclosed_think"
+  },
+  {
+    "id": "th-alevel-soc-00",
+    "domain": "thai",
+    "category": "thai_alevel_lang_soc",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "X=A (gold E); Y unclosed_think"
+  },
+  {
+    "id": "th-alevel-soc-01",
+    "domain": "thai",
+    "category": "thai_alevel_lang_soc",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both B"
+  },
+  {
+    "id": "th-alevel-soc-02",
+    "domain": "thai",
+    "category": "thai_alevel_lang_soc",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "Both unclosed_think"
+  },
+  {
+    "id": "th-alevel-soc-03",
+    "domain": "thai",
+    "category": "thai_alevel_lang_soc",
+    "grade_X": 0,
+    "grade_Y": 1,
+    "note": "X unclosed_think; Y=B"
+  },
+  {
+    "id": "th-tpat1-quant-00",
+    "domain": "thai",
+    "category": "thai_tpat1_tgat",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both C"
+  },
+  {
+    "id": "th-tpat1-quant-01",
+    "domain": "thai",
+    "category": "thai_tpat1_tgat",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both B"
+  },
+  {
+    "id": "th-tpat1-quant-02",
+    "domain": "thai",
+    "category": "thai_tpat1_tgat",
+    "grade_X": 0,
+    "grade_Y": 1,
+    "note": "X unclosed_think; Y=D (28%)"
+  },
+  {
+    "id": "th-tpat1-quant-03",
+    "domain": "thai",
+    "category": "thai_tpat1_tgat",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both D"
+  },
+  {
+    "id": "th-tpat1-quant-04",
+    "domain": "thai",
+    "category": "thai_tpat1_tgat",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both C"
+  },
+  {
+    "id": "th-tpat1-quant-05",
+    "domain": "thai",
+    "category": "thai_tpat1_tgat",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both E"
+  },
+  {
+    "id": "th-tpat1-quant-06",
+    "domain": "thai",
+    "category": "thai_tpat1_tgat",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both E"
+  },
+  {
+    "id": "th-tpat1-quant-07",
+    "domain": "thai",
+    "category": "thai_tpat1_tgat",
+    "grade_X": 0,
+    "grade_Y": 1,
+    "note": "X unclosed_think; Y=A (3)"
+  },
+  {
+    "id": "th-tgat2-00",
+    "domain": "thai",
+    "category": "thai_tpat1_tgat",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "Both unclosed_think"
+  },
+  {
+    "id": "th-tgat2-01",
+    "domain": "thai",
+    "category": "thai_tpat1_tgat",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both C"
+  },
+  {
+    "id": "th-tgat2-02",
+    "domain": "thai",
+    "category": "thai_tpat1_tgat",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both A"
+  },
+  {
+    "id": "th-tgat2-03",
+    "domain": "thai",
+    "category": "thai_tpat1_tgat",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both D"
+  },
+  {
+    "id": "th-tgat2-04",
+    "domain": "thai",
+    "category": "thai_tpat1_tgat",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both B"
+  },
+  {
+    "id": "th-tgat2-05",
+    "domain": "thai",
+    "category": "thai_tpat1_tgat",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both A"
+  },
+  {
+    "id": "th-tgat2-06",
+    "domain": "thai",
+    "category": "thai_tpat1_tgat",
+    "grade_X": 1,
+    "grade_Y": 0,
+    "note": "X=B; Y=E"
+  },
+  {
+    "id": "th-ic-00",
+    "domain": "thai",
+    "category": "thai_ic_finance",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both B"
+  },
+  {
+    "id": "th-ic-01",
+    "domain": "thai",
+    "category": "thai_ic_finance",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "X=A (gold C); Y Chinese repetition collapse 合同中..."
+  },
+  {
+    "id": "th-ic-02",
+    "domain": "thai",
+    "category": "thai_ic_finance",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both C"
+  },
+  {
+    "id": "th-ic-03",
+    "domain": "thai",
+    "category": "thai_ic_finance",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both D"
+  },
+  {
+    "id": "th-ic-04",
+    "domain": "thai",
+    "category": "thai_ic_finance",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both B"
+  },
+  {
+    "id": "th-mgsm-00",
+    "domain": "thai",
+    "category": "thai_mgsm_math",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both 20"
+  },
+  {
+    "id": "th-mgsm-01",
+    "domain": "thai",
+    "category": "thai_mgsm_math",
+    "grade_X": 0,
+    "grade_Y": 1,
+    "note": "X=36 (sum instead of diff); Y=24"
+  },
+  {
+    "id": "th-mgsm-02",
+    "domain": "thai",
+    "category": "thai_mgsm_math",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "Both 1 (gold 3)"
+  },
+  {
+    "id": "th-mgsm-03",
+    "domain": "thai",
+    "category": "thai_mgsm_math",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both 77"
+  },
+  {
+    "id": "th-mgsm-04",
+    "domain": "thai",
+    "category": "thai_mgsm_math",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "X=45 (gold 48); Y unclosed_think"
+  },
+  {
+    "id": "th-mgsm-05",
+    "domain": "thai",
+    "category": "thai_mgsm_math",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both 75"
+  },
+  {
+    "id": "th-mgsm-06",
+    "domain": "thai",
+    "category": "thai_mgsm_math",
+    "grade_X": 1,
+    "grade_Y": 0,
+    "note": "X=2; Y=38 (+3 instead of -3)"
+  },
+  {
+    "id": "th-mgsm-07",
+    "domain": "thai",
+    "category": "thai_mgsm_math",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "Both 45"
+  },
+  {
+    "id": "th-mgsm-08",
+    "domain": "thai",
+    "category": "thai_mgsm_math",
+    "grade_X": 1,
+    "grade_Y": 0,
+    "note": "X=5; Y=30 (forgot divide by 6)"
+  },
+  {
+    "id": "th-mgsm-09",
+    "domain": "thai",
+    "category": "thai_mgsm_math",
+    "grade_X": 1,
+    "grade_Y": 0,
+    "note": "X=160; Y unclosed_think"
+  },
+  {
+    "id": "code-bcb-bigcodebench-19",
+    "domain": "code",
+    "category": "code_bigcodebench_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-bcb-bigcodebench-310",
+    "domain": "code",
+    "category": "code_bigcodebench_hard",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-bcb-bigcodebench-368",
+    "domain": "code",
+    "category": "code_bigcodebench_hard",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-bcb-bigcodebench-454",
+    "domain": "code",
+    "category": "code_bigcodebench_hard",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-bcb-bigcodebench-592",
+    "domain": "code",
+    "category": "code_bigcodebench_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-bcb-bigcodebench-594",
+    "domain": "code",
+    "category": "code_bigcodebench_hard",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-bcb-bigcodebench-720",
+    "domain": "code",
+    "category": "code_bigcodebench_hard",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-bcb-bigcodebench-765",
+    "domain": "code",
+    "category": "code_bigcodebench_hard",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-bcb-bigcodebench-771",
+    "domain": "code",
+    "category": "code_bigcodebench_hard",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-bcb-bigcodebench-777",
+    "domain": "code",
+    "category": "code_bigcodebench_hard",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-bcb-bigcodebench-800",
+    "domain": "code",
+    "category": "code_bigcodebench_hard",
+    "grade_X": 0,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-bcb-bigcodebench-854",
+    "domain": "code",
+    "category": "code_bigcodebench_hard",
+    "grade_X": 0,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-bcb-bigcodebench-857",
+    "domain": "code",
+    "category": "code_bigcodebench_hard",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-bcb-bigcodebench-906",
+    "domain": "code",
+    "category": "code_bigcodebench_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-bcb-bigcodebench-928",
+    "domain": "code",
+    "category": "code_bigcodebench_hard",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-bcb-bigcodebench-963",
+    "domain": "code",
+    "category": "code_bigcodebench_hard",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-bcb-bigcodebench-988",
+    "domain": "code",
+    "category": "code_bigcodebench_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-he-068",
+    "domain": "code",
+    "category": "code_humaneval_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-he-081",
+    "domain": "code",
+    "category": "code_humaneval_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-he-078",
+    "domain": "code",
+    "category": "code_humaneval_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-he-067",
+    "domain": "code",
+    "category": "code_humaneval_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-he-032",
+    "domain": "code",
+    "category": "code_humaneval_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-he-087",
+    "domain": "code",
+    "category": "code_humaneval_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-he-072",
+    "domain": "code",
+    "category": "code_humaneval_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-he-095",
+    "domain": "code",
+    "category": "code_humaneval_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-he-041",
+    "domain": "code",
+    "category": "code_humaneval_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-he-074",
+    "domain": "code",
+    "category": "code_humaneval_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-he-099",
+    "domain": "code",
+    "category": "code_humaneval_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-he-094",
+    "domain": "code",
+    "category": "code_humaneval_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-he-010",
+    "domain": "code",
+    "category": "code_humaneval_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-he-088",
+    "domain": "code",
+    "category": "code_humaneval_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-he-038",
+    "domain": "code",
+    "category": "code_humaneval_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-he-079",
+    "domain": "code",
+    "category": "code_humaneval_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-he-086",
+    "domain": "code",
+    "category": "code_humaneval_hard",
+    "grade_X": 1,
+    "grade_Y": 0,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-he-017",
+    "domain": "code",
+    "category": "code_humaneval_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-he-069",
+    "domain": "code",
+    "category": "code_humaneval_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-he-040",
+    "domain": "code",
+    "category": "code_humaneval_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-mbpp-100",
+    "domain": "code",
+    "category": "code_mbpp_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-mbpp-468",
+    "domain": "code",
+    "category": "code_mbpp_hard",
+    "grade_X": 1,
+    "grade_Y": 0,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-mbpp-771",
+    "domain": "code",
+    "category": "code_mbpp_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-mbpp-129",
+    "domain": "code",
+    "category": "code_mbpp_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-mbpp-245",
+    "domain": "code",
+    "category": "code_mbpp_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-mbpp-721",
+    "domain": "code",
+    "category": "code_mbpp_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-mbpp-306",
+    "domain": "code",
+    "category": "code_mbpp_hard",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-mbpp-751",
+    "domain": "code",
+    "category": "code_mbpp_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-mbpp-71",
+    "domain": "code",
+    "category": "code_mbpp_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-mbpp-622",
+    "domain": "code",
+    "category": "code_mbpp_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-mbpp-428",
+    "domain": "code",
+    "category": "code_mbpp_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-mbpp-603",
+    "domain": "code",
+    "category": "code_mbpp_hard",
+    "grade_X": 0,
+    "grade_Y": 0,
+    "note": "hidden_unit_tests_verified"
+  },
+  {
+    "id": "code-mbpp-733",
+    "domain": "code",
+    "category": "code_mbpp_hard",
+    "grade_X": 1,
+    "grade_Y": 1,
+    "note": "hidden_unit_tests_verified"
+  }
+]

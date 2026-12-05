@@ -1,0 +1,9 @@
+{
+  "format": "mlx_serve_extra_svd_lora_v1",
+  "sources": [
+    "Multilingual-Fix (lm_head only, rank 29, weight=1.0)"
+  ],
+  "trunk_loras": 0,
+  "lm_head_lora": true,
+  "tensor_count": 2
+}

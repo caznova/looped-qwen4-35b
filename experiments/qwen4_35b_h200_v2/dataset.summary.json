@@ -1,0 +1,22 @@
+{
+  "bucket_counts": {
+    "sup": 1388,
+    "ret": 199,
+    "val": 46
+  },
+  "token_counts": {
+    "sup": 812863,
+    "ret": 383574,
+    "val": 42393
+  },
+  "effort_distribution": {
+    "xhigh": 607,
+    "high": 366,
+    "low": 278,
+    "direct": 382
+  },
+  "decontaminated_count": 0,
+  "refusal_filtered_count": 0,
+  "failed_filtered_count": 184,
+  "stop_only_filtered_count": 71
+}

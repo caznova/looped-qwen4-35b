@@ -1,0 +1,154 @@
+{
+  "v2_mf_only_t0": {
+    "rss_gb": 23.04,
+    "avg_decode": 54.74,
+    "avg_al": 3.33,
+    "rows": [
+      {
+        "task": "chat_short",
+        "t": 1,
+        "tok": 613,
+        "prefill": 130.6,
+        "decode": 34.5,
+        "al": 1.92,
+        "disabled": false
+      },
+      {
+        "task": "code_merge",
+        "t": 1,
+        "tok": 243,
+        "prefill": 192.5,
+        "decode": 72.1,
+        "al": 4.02,
+        "disabled": false
+      },
+      {
+        "task": "code_algo",
+        "t": 2,
+        "tok": 559,
+        "prefill": 191.5,
+        "decode": 47.7,
+        "al": 3.74,
+        "disabled": false
+      },
+      {
+        "task": "math_gsm",
+        "t": 1,
+        "tok": 455,
+        "prefill": 298.7,
+        "decode": 74.6,
+        "al": 4.12,
+        "disabled": false
+      },
+      {
+        "task": "thai_tech",
+        "t": 1,
+        "tok": 676,
+        "prefill": 240.8,
+        "decode": 53.8,
+        "al": 2.95,
+        "disabled": false
+      },
+      {
+        "task": "thai_mgsm",
+        "t": 1,
+        "tok": 469,
+        "prefill": 293.5,
+        "decode": 61.4,
+        "al": 3.49,
+        "disabled": false
+      },
+      {
+        "task": "thai_logic",
+        "t": 2,
+        "tok": 333,
+        "prefill": 216.2,
+        "decode": 39.1,
+        "al": 3.04,
+        "disabled": false
+      }
+    ]
+  },
+  "v2_mf_only_t06": {
+    "rss_gb": 23.05,
+    "avg_decode": 51.26,
+    "avg_al": 3.24,
+    "rows": [
+      {
+        "task": "chat_short",
+        "t": 1,
+        "tok": 736,
+        "prefill": 145.7,
+        "decode": 33.9,
+        "al": 1.95,
+        "disabled": false
+      },
+      {
+        "task": "code_merge",
+        "t": 1,
+        "tok": 230,
+        "prefill": 192.6,
+        "decode": 69.1,
+        "al": 3.98,
+        "disabled": false
+      },
+      {
+        "task": "code_algo",
+        "t": 2,
+        "tok": 768,
+        "prefill": 187.0,
+        "decode": 38.4,
+        "al": 3.12,
+        "disabled": false
+      },
+      {
+        "task": "math_gsm",
+        "t": 1,
+        "tok": 433,
+        "prefill": 295.2,
+        "decode": 74.6,
+        "al": 4.37,
+        "disabled": false
+      },
+      {
+        "task": "thai_tech",
+        "t": 1,
+        "tok": 678,
+        "prefill": 237.5,
+        "decode": 47.2,
+        "al": 2.74,
+        "disabled": false
+      },
+      {
+        "task": "thai_mgsm",
+        "t": 1,
+        "tok": 559,
+        "prefill": 292.6,
+        "decode": 56.2,
+        "al": 3.3,
+        "disabled": false
+      },
+      {
+        "task": "thai_logic",
+        "t": 2,
+        "tok": 321,
+        "prefill": 213.8,
+        "decode": 39.4,
+        "al": 3.21,
+        "disabled": false
+      }
+    ]
+  },
+  "bench100_perf": {
+    "elapsed_s": 880.4,
+    "rss_gb": 23.14,
+    "t1_count": 33,
+    "t2_count": 67,
+    "avg_decode_tps": 53.52,
+    "peak_decode_tps": 90.9,
+    "avg_al": 3.63,
+    "code_pass": 34,
+    "code_total": 50,
+    "cjk_thai": 0
+  }
+}
