@@ -13,7 +13,7 @@ import torch
 
 from looped_qwen_next.loop_math import FourStreamWorkspaceEntry, LoopNextConfig
 from looped_qwen_next.mlx_sidecar import MlxLoopedQwen4Adapter
-from mlx_flash.looped_qwen38_flash import LoRALinear
+from mlx_flash.looped_qwen38_flash import LoRALinear, LoRAPair
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -76,6 +76,33 @@ def test_lora_linear_zero_skip_and_training_bypass():
     y_train = lora(x)
     mx.eval(y_train)
     np.testing.assert_allclose(np.array(y_train), np.array(y_base), atol=1e-6)
+
+
+def test_lora_pair_zero_skip_and_training_bypass():
+    pair = LoRAPair(in_dims=8, out_dims=6, rank=4, alpha=8.0)
+    mx.eval(pair.parameters())
+    assert pair._is_zero_b is True
+
+    x = mx.ones((1, 4, 8))
+    pair.train(False)
+    assert pair.delta(x, mx.float32) is None
+
+    pair.lora_b = mx.ones_like(pair.lora_b) * 0.25
+    pair.refresh_zero_skip()
+    assert pair._is_zero_b is False
+    d_nz = pair.delta(x, mx.float32)
+    assert d_nz is not None
+    mx.eval(d_nz)
+    assert float(mx.max(mx.abs(d_nz)).item()) > 0.0
+
+    pair.lora_b = mx.zeros_like(pair.lora_b)
+    pair.refresh_zero_skip()
+    assert pair._is_zero_b is True
+    pair.train(True)
+    d_tr = pair.delta(x, mx.float32)
+    assert d_tr is not None
+    mx.eval(d_tr)
+    assert float(mx.max(mx.abs(d_tr)).item()) == 0.0
 
 
 def test_mlx_flash_layer_tap_pre_layer_parity():

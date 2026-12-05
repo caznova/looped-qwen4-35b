@@ -420,7 +420,7 @@ class LoRAPair(nn.Module):
         self._max_slot = int(max_slot) if max_slot is not None else None
 
     def delta(self, x: mx.array, out_dtype: mx.Dtype) -> Optional[mx.array]:
-        if not self._active or self.rank <= 0:
+        if not self._active or self.rank <= 0 or (not self.training and self._is_zero_b):
             return None
         if self.training or self.fp32_eval:
             h = x.astype(mx.float32) @ self.lora_a.T
@@ -1891,5 +1891,5 @@ class LoopedQwen38Flash(nn.Module):
         self.load_weights(filtered, strict=False)
         mx.eval(self.trainable_parameters())
         for _, mod in self.named_modules():
-            if isinstance(mod, LoRALinear):
+            if isinstance(mod, (LoRALinear, LoRAPair)):
                 mod.refresh_zero_skip()
