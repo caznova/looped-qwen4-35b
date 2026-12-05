@@ -573,6 +573,55 @@ def share_qwen4_decoder_layer_weights(dst_layer: nn.Module, src_layer: nn.Module
                 if hasattr(src_sa.indexer, iattr):
                     setattr(dst_sa.indexer, iattr, getattr(src_sa.indexer, iattr))
 
+_KV_SCALE_ATTRS = (
+    "_k_scale",
+    "_v_scale",
+    "_q_scale",
+    "k_scale",
+    "v_scale",
+    "_k_scale_float",
+    "_v_scale_float",
+)
+
+
+def propagate_loop_pass_kv_scales(
+    base_layers: Sequence[nn.Module],
+    extra_pass_layers: Sequence[Sequence[nn.Module]],
+    core_start: int,
+    core_end: int,
+) -> int:
+    """Copy calibrated FP8 KV/Q scales from pass-0 attention/QSA modules onto extra-pass shells."""
+    copied = 0
+    for pass_layers in extra_pass_layers:
+        for offset, dst_layer in enumerate(pass_layers):
+            lid = core_start + offset
+            if lid >= core_end or lid >= len(base_layers):
+                continue
+            src_layer = base_layers[lid]
+            src_mods = dict(src_layer.named_modules())
+            for name, dst_mod in dst_layer.named_modules():
+                src_mod = src_mods.get(name)
+                if src_mod is None:
+                    continue
+                for attr in _KV_SCALE_ATTRS:
+                    if not hasattr(src_mod, attr):
+                        continue
+                    src_val = getattr(src_mod, attr)
+                    if src_val is None:
+                        continue
+                    if isinstance(src_val, torch.Tensor):
+                        dst_val = getattr(dst_mod, attr, None)
+                        if isinstance(dst_val, torch.Tensor) and dst_val.shape == src_val.shape:
+                            with torch.no_grad():
+                                dst_val.copy_(src_val.to(device=dst_val.device, dtype=dst_val.dtype))
+                        else:
+                            setattr(dst_mod, attr, src_val.detach().clone())
+                    else:
+                        setattr(dst_mod, attr, src_val)
+                    copied += 1
+    return copied
+
+
 def _module_out_rows(mod: Optional[nn.Module]) -> int:
     """Rows (output features) of a linear's logical weight (`0` when unavailable). Quantized linears keep a logical `weight`."""
     w = getattr(mod, "weight", None)
@@ -637,7 +686,13 @@ def attach_or_update_qwen4_layer_loras(
     pfx = f"layers.{layer_idx}"
     is_row_tp = tp_size > 1
 
-    def _fold(subkey: str, shard_mode: str):
+    def _fold(
+        subkey: str,
+        shard_mode: str,
+        *,
+        col_blocks: Optional[Sequence[int]] = None,
+        num_heads: Optional[int] = None,
+    ):
         pair = fold_lora_pair_tp(
             tensors,
             f"{pfx}.{subkey}",
@@ -650,6 +705,8 @@ def attach_or_update_qwen4_layer_loras(
             tp_size=tp_size,
             shard_mode=shard_mode,
             dtype=dtype,
+            col_blocks=col_blocks,
+            num_heads=num_heads,
         )
         return (pair[0].to(device), pair[1].to(device)) if pair is not None else None
 
@@ -659,7 +716,7 @@ def attach_or_update_qwen4_layer_loras(
             return
         cur = getattr(parent, attr)
         if isinstance(cur, SlicedLoRALinear):
-            cur.update_slices_(slices)
+            cur.update_slices_(slices, allow_partial=True)
         else:
             setattr(
                 parent,
@@ -679,7 +736,9 @@ def attach_or_update_qwen4_layer_loras(
         key_dim, val_dim, nv_local = _tp_local_gdn_dims(text_cfg, tp_size)
         qkv_local = 2 * key_dim + val_dim
 
-        p_qkv = _fold("linear_attn.in_proj_qkv", "col")
+        k_all = int(text_cfg.linear_num_key_heads) * int(text_cfg.linear_key_head_dim)
+        v_all = int(text_cfg.linear_num_value_heads) * int(text_cfg.linear_value_head_dim)
+        p_qkv = _fold("linear_attn.in_proj_qkv", "col", col_blocks=(k_all, k_all, v_all))
         p_z = _fold("linear_attn.in_proj_z", "col")
         if hasattr(la, "in_proj_qkvz"):
             sl = []
@@ -718,9 +777,10 @@ def attach_or_update_qwen4_layer_loras(
         q_out_mult = _to_int(_env_str("VLLM_LOOPED_Q_OUT_MULT")) or FAMILY_SPECS.get(rcfg.model_family, FAMILY_SPECS["qwen4_exp"]).default_q_out_mult
         q_local, kv_local = _tp_local_attn_dims(layer, text_cfg, tp_size, q_out_mult)
 
+        n_kv_heads = _to_int(getattr(text_cfg, "num_key_value_heads", None))
         pq = _fold("self_attn.q_proj", "col")
-        pk = _fold("self_attn.k_proj", "col")
-        pv = _fold("self_attn.v_proj", "col")
+        pk = _fold("self_attn.k_proj", "col", num_heads=n_kv_heads)
+        pv = _fold("self_attn.v_proj", "col", num_heads=n_kv_heads)
         pi = _fold("self_attn.indexer.index_qk_proj", "none") if getattr(sa, "indexer", None) is not None else None
         fused_idx = bool(getattr(sa, "fuse_indexer_projection", False))
         idx_fused_sz = int(getattr(sa, "index_qk_size", 0) or 0) if fused_idx else 0
@@ -796,7 +856,7 @@ def attach_or_update_qwen4_layer_loras(
         ) or _to_int(getattr(cur_gate, "num_experts", None)) or int(pr[1].shape[-1])
         r_slices = [(0, int(n_exp), pr[0], pr[1])]
         if isinstance(cur_gate, SlicedTopKRouter):
-            cur_gate.lora_linear.update_slices_(r_slices)
+            cur_gate.lora_linear.update_slices_(r_slices, allow_partial=True)
             attached += 1
         elif hasattr(cur_gate, "top_k") and hasattr(cur_gate, "norm_topk_prob"):
             lin = nn.Linear(
@@ -1016,6 +1076,12 @@ class LoopedQwen4ExpController(nn.Module):
         tensors = _normalize_vllm_ckpt_tensors(raw_tensors, self.rcfg)
         T = 1 if self.rcfg.control_t1 else self.rcfg.num_passes
         total_attached = 0
+
+        for layer_list in (self.base_layers, *self.extra_pass_layers):
+            for layer in layer_list:
+                for mod in layer.modules():
+                    if isinstance(mod, SlicedLoRALinear):
+                        mod.zero_slices_()
 
         if self.rcfg.control_t1:
             # Single-pass LoRA control (`n_layers` layers total): attach Core LoRAs (p_idx=0, rem_idx=0)
@@ -1511,17 +1577,23 @@ def _define_looped_classes(family: str):
                 h_cur = ctrl.entries[p_idx](anchor_h, s_prev)
                 next_taps: Dict[int, torch.Tensor] = {}
                 pass_layers = ctrl.extra_pass_layers[p_idx]
+                bo_p = None
+                inj_p = None
                 for offset in range(ce - cs):
                     lid = cs + offset
                     if lid in mixer_set:
+                        if bo_p is not None and offset > 0:
+                            h_cur = _mat_hc(pass_layers[offset - 1], h_cur, bo_p, inj_p)
+                            bo_p, inj_p = None, None
                         m_in = s_prev if is_core_exit else prev_taps[lid]
                         if not is_core_exit and p < T - 1:
                             next_taps[lid] = h_cur
                         h_cur = ctrl.mixers[p_idx][str(lid)](h_cur, m_in)
                     h_cur, bo_p, inj_p = _call_layer_deferred(
-                        pass_layers[offset], h_cur, None, None, positions, None, None, None
+                        pass_layers[offset], h_cur, bo_p, inj_p, positions, None, None, None
                     )
-                    h_cur = _mat_hc(pass_layers[offset], h_cur, bo_p, inj_p)
+                if ce > cs and bo_p is not None:
+                    h_cur = _mat_hc(pass_layers[ce - cs - 1], h_cur, bo_p, inj_p)
                 prev_taps = next_taps
                 s_prev = h_cur
 
@@ -1571,6 +1643,12 @@ def _define_looped_classes(family: str):
             for offset, dst_layer in enumerate(pass_layers):
                 src_layer = ctrl.base_layers[ctrl.rcfg.core_start + offset]
                 share_qwen4_decoder_layer_weights(dst_layer, src_layer)
+        propagate_loop_pass_kv_scales(
+            ctrl.base_layers,
+            ctrl.extra_pass_layers,
+            ctrl.rcfg.core_start,
+            ctrl.rcfg.core_end,
+        )
         n_attached = 0
         if ctrl.rcfg.ckpt_path and not getattr(owner, "_loop_weights_bound", False):
             n_attached = ctrl.reload_loop_adapter_inplace(
