@@ -220,10 +220,35 @@ def test_export_mlx_serve_loop_synthetic_qwen4_moe(tmp_path, drm):
         gm = raw[f"{we}.g_mix_base"] + raw[f"{we}.g_mix_pass"][pe] + raw[f"{we}.g_mix_rem"][re_]
         gs = raw[f"{we}.g_state_base"] + raw[f"{we}.g_state_pass"][pe] + raw[f"{we}.g_state_rem"][re_]
         torch.testing.assert_close(w[f"pass.{p}.{we}.gs_tanh"], torch.tanh(gs))
-        torch.testing.assert_close(w[f"pass.{p}.{we}.gm"], torch.tanh(gm) if drm else gm)
+        torch.testing.assert_close(w[f"pass.{p}.{we}.gm"], gm)
         g = raw[f"{mx_}.gamma"] + raw[f"{mx_}.gamma_pass"][pe] + raw[f"{mx_}.gamma_rem"][re_]
         dk = raw[f"{mx_}.delta_kappa"] + raw[f"{mx_}.dkappa_pass"][pe] + raw[f"{mx_}.dkappa_rem"][re_]
-        torch.testing.assert_close(w[f"pass.{p}.mixer.5.gamma"], torch.tanh(g) if drm else g)
-        torch.testing.assert_close(w[f"pass.{p}.mixer.5.one_plus_dkappa"], 1.0 + (torch.tanh(dk) if drm else dk))
+        torch.testing.assert_close(w[f"pass.{p}.mixer.5.gamma"], g)
+        torch.testing.assert_close(w[f"pass.{p}.mixer.5.one_plus_dkappa"], 1.0 + dk)
+        if drm:
+            torch.testing.assert_close(w[f"pass.{p}.{we}.gm_tanh"], torch.tanh(gm))
+            torch.testing.assert_close(w[f"pass.{p}.mixer.5.gamma_tanh"], torch.tanh(g))
+            torch.testing.assert_close(w[f"pass.{p}.mixer.5.one_plus_dkappa_tanh"], 1.0 + torch.tanh(dk))
+        else:
+            assert f"pass.{p}.{we}.gm_tanh" not in w
+            assert f"pass.{p}.mixer.5.gamma_tanh" not in w
+            assert f"pass.{p}.mixer.5.one_plus_dkappa_tanh" not in w
     assert "pass.1.layers.4.self_attn.q_proj.a_t" in w
     assert "coda.layers.8.self_attn.q_proj.b_eff_t" in w
+
+    if drm:
+        out_sushi = tmp_path / "out_sushi"
+        exp.main(["--ckpt", str(ckpt), "--out-dir", str(out_sushi), "--num-passes", "3", "--sushi-compat"])
+        meta_s = json.loads((out_sushi / "loop_adapter_mlx.json").read_text())
+        assert meta_s["sushi_compat"] is True
+        ws = st_torch.load_file(str(out_sushi / "loop_adapter_mlx.safetensors"))
+        for p, (pe, re_) in {1: (0, 1), 2: (1, 0)}.items():
+            gm = raw[f"{we}.g_mix_base"] + raw[f"{we}.g_mix_pass"][pe] + raw[f"{we}.g_mix_rem"][re_]
+            g = raw[f"{mx_}.gamma"] + raw[f"{mx_}.gamma_pass"][pe] + raw[f"{mx_}.gamma_rem"][re_]
+            dk = raw[f"{mx_}.delta_kappa"] + raw[f"{mx_}.dkappa_pass"][pe] + raw[f"{mx_}.dkappa_rem"][re_]
+            torch.testing.assert_close(ws[f"pass.{p}.{we}.gm"], torch.tanh(gm))
+            torch.testing.assert_close(ws[f"pass.{p}.mixer.5.gamma"], torch.tanh(g))
+            torch.testing.assert_close(ws[f"pass.{p}.mixer.5.one_plus_dkappa"], 1.0 + torch.tanh(dk))
+            assert f"pass.{p}.{we}.gm_tanh" not in ws
+            assert f"pass.{p}.mixer.5.gamma_tanh" not in ws
+            assert f"pass.{p}.mixer.5.one_plus_dkappa_tanh" not in ws

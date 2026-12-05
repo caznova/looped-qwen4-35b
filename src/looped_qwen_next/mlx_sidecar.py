@@ -68,6 +68,8 @@ class MlxLoopedQwen4Adapter:
         self.loop_cd_ref = str(meta.get("loop_cd_ref", "prev"))
         self.loop_cd_rms_mode = str(meta.get("loop_cd_rms_mode", "global"))
         self.delta_rms_match = bool(meta.get("delta_rms_match", False))
+        self.sushi_compat = bool(meta.get("sushi_compat", False))
+        self.gates_prefolded_tanh = bool(meta.get("gates_prefolded_tanh", False))
         self.eps = 1e-6
 
     @classmethod
@@ -167,7 +169,13 @@ class MlxLoopedQwen4Adapter:
             delta4 = self._rms_match(delta4, af)
 
         gs_tanh = self._to_f32(w[f"pass.{pass_idx}.workspace_entry.gs_tanh"])
-        gm = self._to_f32(w[f"pass.{pass_idx}.workspace_entry.gm"])
+        gm_tanh_key = f"pass.{pass_idx}.workspace_entry.gm_tanh"
+        if gm_tanh_key in w:
+            gm = self._to_f32(w[gm_tanh_key])
+        else:
+            gm = self._to_f32(w[f"pass.{pass_idx}.workspace_entry.gm"])
+            if self.delta_rms_match and not (self.sushi_compat or self.gates_prefolded_tanh):
+                gm = xp.tanh(gm)
         out4 = af + gs_tanh * (s_hat - af) + gm * delta4
         return self._cast_like(out4.reshape(*prefix, self.hc_count * self.hidden_size), anchor)
 
@@ -188,8 +196,20 @@ class MlxLoopedQwen4Adapter:
         x4 = self._to_f32(h_cur).reshape(*prefix, self.hc_count, self.hidden_size)
         if self.delta_rms_match:
             delta4 = self._rms_match(delta4, x4)
-        one_plus_dk = self._to_f32(w[f"pass.{pass_idx}.mixer.{layer_idx}.one_plus_dkappa"])
-        gamma = self._to_f32(w[f"pass.{pass_idx}.mixer.{layer_idx}.gamma"])
+        dk_tanh_key = f"pass.{pass_idx}.mixer.{layer_idx}.one_plus_dkappa_tanh"
+        if dk_tanh_key in w:
+            one_plus_dk = self._to_f32(w[dk_tanh_key])
+        else:
+            one_plus_dk = self._to_f32(w[f"pass.{pass_idx}.mixer.{layer_idx}.one_plus_dkappa"])
+            if self.delta_rms_match and not (self.sushi_compat or self.gates_prefolded_tanh):
+                one_plus_dk = 1.0 + xp.tanh(one_plus_dk - 1.0)
+        gamma_tanh_key = f"pass.{pass_idx}.mixer.{layer_idx}.gamma_tanh"
+        if gamma_tanh_key in w:
+            gamma = self._to_f32(w[gamma_tanh_key])
+        else:
+            gamma = self._to_f32(w[f"pass.{pass_idx}.mixer.{layer_idx}.gamma"])
+            if self.delta_rms_match and not (self.sushi_compat or self.gates_prefolded_tanh):
+                gamma = xp.tanh(gamma)
         out4 = one_plus_dk * x4 + gamma * delta4
         return self._cast_like(out4.reshape(*prefix, self.hc_count * self.hidden_size), h_cur)
 

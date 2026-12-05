@@ -329,13 +329,14 @@ class FourStreamWorkspaceEntry(nn.Module):
         gs, gm = self.effective_gates(p_eff, r_eff)
         if anchor_only:
             # Isolate static extra-depth compute from recurrent state carry: discard s_prev completely.
+            if self.delta_rms_match:
+                # rms_match() is scale-invariant in delta: zeroing ns cannot shrink the injection, it only re-aims it
+                # at full |tanh(g_mix)| * RMS(anchor). A state-free v4 pass therefore starts from the bare anchor.
+                return anchor
             zeros_ns = torch.zeros_like(na)
             cat_flat = torch.cat([zeros_ns.flatten(-2), na.flatten(-2)], dim=-1)
             delta = F.linear(F.linear(cat_flat, self.entry_a), self.entry_b).reshape_as(af)
-            if self.delta_rms_match:
-                out = af + torch.tanh(gm) * rms_match(delta, ref_af, eps=self.norm_s.eps)
-            else:
-                out = af + gm * delta
+            out = af + gm * delta
             return out.flatten(-2).to(orig_dtype)
 
         sf = s_prev.reshape(*prefix_shape, self.hc_count, self.hidden_size).float()

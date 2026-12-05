@@ -1258,9 +1258,16 @@ class LoopedQwen4Exp(nn.Module):
                 raise KeyError(
                     f"Loop checkpoint key mismatch: missing={sorted(missing)[:5]}, unexpected={sorted(unexpected)[:5]}"
                 )
+            bad_shape = [
+                (k, tuple(loaded[k].shape), tuple(p.shape))
+                for k, p in param_map.items()
+                if k in loaded and tuple(loaded[k].shape) != tuple(p.shape)
+            ]
+            if bad_shape:
+                raise ValueError(f"Loop checkpoint shape mismatch: {bad_shape[:5]}")
             with torch.no_grad():
                 for k, p in param_map.items():
-                    if k in loaded and tuple(loaded[k].shape) == tuple(p.shape):
+                    if k in loaded:
                         p.copy_(loaded[k].to(device=p.device, dtype=p.dtype))
         self.workspace_entry._eval_zero_cache.clear()
         for m in self.cross_pass_mixers.values():

@@ -97,6 +97,11 @@ class LoRALinear(nn.Module):
         self._p_idx: Optional[int] = None
         self._rem_idx: Optional[int] = None
         self._max_slot: Optional[int] = None
+        self._is_zero_b: bool = False
+        self.refresh_zero_skip()
+
+    def refresh_zero_skip(self):
+        self._is_zero_b = not bool(mx.any(self.lora_b != 0).item())
 
     def set_active(self, active: bool):
         self._active = active
@@ -116,7 +121,7 @@ class LoRALinear(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         y = self.base(x)
-        if not self._active or self.rank <= 0:
+        if not self._active or self.rank <= 0 or (not self.training and self._is_zero_b):
             return y
         if self.training or self.fp32_eval:
             h = x.astype(mx.float32) @ self.lora_a.T
@@ -392,6 +397,11 @@ class LoRAPair(nn.Module):
         self._p_idx: Optional[int] = None
         self._rem_idx: Optional[int] = None
         self._max_slot: Optional[int] = None
+        self._is_zero_b: bool = False
+        self.refresh_zero_skip()
+
+    def refresh_zero_skip(self):
+        self._is_zero_b = not bool(mx.any(self.lora_b != 0).item())
 
     def set_active(self, active: bool):
         self._active = active
@@ -1313,15 +1323,14 @@ class LoopedQwen38Flash(nn.Module):
                 if (cfg.mixer_source == "layer_tap" and prev_taps is not None)
                 else m_prev
             )
+            if next_taps_out is not None:
+                next_taps_out.append(out)
             if ablate:
                 out = step.layer(out, input_ids=None, ssm_mask=ssm_mask, cache=step_cache)
             elif ckpt and step_cache is None:
                 out = checkpoint_module(step)(out, m_src, p_idx, rem_idx, ssm_mask, None, max_slot)
             else:
                 out = step(out, m_src, p_idx, rem_idx, ssm_mask, step_cache, max_slot=max_slot)
-
-            if next_taps_out is not None:
-                next_taps_out.append(out)
 
             if i == n_core - 1 and cfg.mode == "residual_refine" and not ablate:
                 rg_idx = p - 1
@@ -1528,8 +1537,8 @@ class LoopedQwen38Flash(nn.Module):
                     out = anchor
                     cur_taps: List[mx.array] = []
                     for i0, (lyr0, c0) in enumerate(zip(self.core_layers, pass_caches)):
-                        out = lyr0(out, input_ids=None, ssm_mask=ssm_m0, cache=c0)
                         cur_taps.append(out)
+                        out = lyr0(out, input_ids=None, ssm_mask=ssm_m0, cache=c0)
                         lid0 = cfg.core_start + i0
                         if pass_cap is not None and lid0 in pass_cap:
                             captured[lid0] = self._contract_tap(lid0, out, apply_bridge=False)
@@ -1881,3 +1890,6 @@ class LoopedQwen38Flash(nn.Module):
         self._mark_adapters_dirty()
         self.load_weights(filtered, strict=False)
         mx.eval(self.trainable_parameters())
+        for _, mod in self.named_modules():
+            if isinstance(mod, LoRALinear):
+                mod.refresh_zero_skip()
