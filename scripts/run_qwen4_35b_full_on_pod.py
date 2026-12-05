@@ -1119,7 +1119,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                         "--group-t1",
                         "2",
                         "--max-gen-tokens",
-                        "4096",
+                        "2048",
                         "--max-seq-len",
                         str(args.max_seq_len),
                         "--save-every",
@@ -1148,6 +1148,9 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             exports: List[Tuple[str, Path]] = []
             sft_ckpt = Path(state["artifacts"]["best_sft_ckpt"])
             exports.append(("sft", sft_ckpt))
+            early50 = sft_dir / "ckpt_0050.safetensors"
+            if early50.is_file() and early50.resolve() != sft_ckpt.resolve():
+                exports.append(("sft0050", early50))
             rlvr_ckpt_str = state["artifacts"].get("best_rlvr_ckpt")
             if rlvr_ckpt_str:
                 exports.append(("rlvr", Path(rlvr_ckpt_str)))

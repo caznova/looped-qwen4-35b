@@ -86,6 +86,9 @@ def chunked_sequence_logprob(
 
 def score_rollout(args: Tuple[Dict[str, Any], str, bool]) -> Tuple[float, Dict[str, Any]]:
     item, raw_text, is_direct = args
+    for stop_tok in ("<|im_end|>", "<|endoftext|>"):
+        if stop_tok in raw_text:
+            raw_text = raw_text.split(stop_tok, 1)[0]
     if is_direct:
         cleaned = raw_text.removeprefix("<think>\n\n</think>\n\n")
         mode_ok = "<think>" not in cleaned and "</think>" not in cleaned
@@ -150,11 +153,12 @@ def run_rlvr_on_loaded_actor(
         prompt_ids_list: List[List[int]] = []
         is_direct_list: List[bool] = []
         for it in batch_items:
-            eff = it["qwen_effort"]
+            eff = str(it.get("qwen_effort") or it.get("effort") or "xhigh").strip().lower()
+            if eff == "medium":
+                eff = "high"
             is_dir = eff == "direct"
             is_direct_list.append(is_dir)
-            msgs = build_messages(it["prompt"], eff)
-            user_only = [m for m in msgs if m["role"] != "system"]
+            user_only = [{"role": "user", "content": it["prompt"]}]
             kw = {"enable_thinking": False} if is_dir else {"enable_thinking": True, "reasoning_effort": eff}
             p_txt = tok.apply_chat_template(user_only, tokenize=False, add_generation_prompt=True, **kw)
             prompt_ids_list.append(tok.encode(p_txt, add_special_tokens=False))
