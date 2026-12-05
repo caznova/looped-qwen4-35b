@@ -599,8 +599,13 @@ def _tp_local_attn_dims(layer: nn.Module, text_cfg: Any, tp_size: int, q_out_mul
 
     if sa is not None and hasattr(sa, "qkv_proj"):
         total = _rows("qkv_proj")
-        if total and kv_cfg and total - 2 * kv_cfg > 0:
-            return total - 2 * kv_cfg, kv_cfg
+        idx_fused = (
+            int(getattr(sa, "index_qk_size", 0) or 0)
+            if getattr(sa, "fuse_indexer_projection", False)
+            else 0
+        )
+        if total and kv_cfg and total - idx_fused - 2 * kv_cfg > 0:
+            return total - idx_fused - 2 * kv_cfg, kv_cfg
         return q_cfg, kv_cfg
     q_rows, k_rows = _rows("q_proj"), _rows("k_proj")
     return (q_rows or q_cfg), (k_rows or kv_cfg)
@@ -716,6 +721,9 @@ def attach_or_update_qwen4_layer_loras(
         pq = _fold("self_attn.q_proj", "col")
         pk = _fold("self_attn.k_proj", "col")
         pv = _fold("self_attn.v_proj", "col")
+        pi = _fold("self_attn.indexer.index_qk_proj", "none") if getattr(sa, "indexer", None) is not None else None
+        fused_idx = bool(getattr(sa, "fuse_indexer_projection", False))
+        idx_fused_sz = int(getattr(sa, "index_qk_size", 0) or 0) if fused_idx else 0
         if hasattr(sa, "qkv_proj"):
             sl_qkv = []
             if pq is not None:
@@ -724,6 +732,8 @@ def attach_or_update_qwen4_layer_loras(
                 sl_qkv.append((q_local, q_local + kv_local, pk[0], pk[1]))
             if pv is not None:
                 sl_qkv.append((q_local + kv_local, q_local + 2 * kv_local, pv[0], pv[1]))
+            if fused_idx and pi is not None and idx_fused_sz > 0:
+                sl_qkv.append((q_local + 2 * kv_local, q_local + 2 * kv_local + idx_fused_sz, pi[0], pi[1]))
             _install(sa, "qkv_proj", sl_qkv)
         else:
             if pq is not None:
@@ -738,15 +748,13 @@ def attach_or_update_qwen4_layer_loras(
             o_rows = _module_out_rows(getattr(sa, "o_proj", None)) or rcfg.hidden_size
             _install(sa, "o_proj", [(0, o_rows, po[0], po[1])], row_allreduce=is_row_tp)
 
-        if getattr(sa, "indexer", None) is not None:
-            pi = _fold("self_attn.indexer.index_qk_proj", "none")
-            if pi is not None:
-                idx_cfg = (
-                    ((_to_int(getattr(text_cfg, "indexer_n_heads", None)) or 0) + (_to_int(getattr(text_cfg, "indexer_kv_heads", None)) or 0))
-                    * (_to_int(getattr(text_cfg, "indexer_head_dim", None)) or 0)
-                )
-                idx_out = _module_out_rows(getattr(sa.indexer, "index_qk_proj", None)) or idx_cfg
-                _install(sa.indexer, "index_qk_proj", [(0, idx_out, pi[0], pi[1])])
+        if not fused_idx and getattr(sa, "indexer", None) is not None and pi is not None and hasattr(sa.indexer, "index_qk_proj"):
+            idx_cfg = (
+                ((_to_int(getattr(text_cfg, "indexer_n_heads", None)) or 0) + (_to_int(getattr(text_cfg, "indexer_kv_heads", None)) or 0))
+                * (_to_int(getattr(text_cfg, "indexer_head_dim", None)) or 0)
+            )
+            idx_out = _module_out_rows(getattr(sa.indexer, "index_qk_proj", None)) or idx_cfg
+            _install(sa.indexer, "index_qk_proj", [(0, idx_out, pi[0], pi[1])])
 
     # 2. Shared Expert MLP (`gate_up_proj` fused in vLLM OR split `gate_proj`, `up_proj`); optional for pure-MoE families.
     sh = getattr(layer.mlp, "shared_expert", None)
