@@ -874,11 +874,13 @@ const GatedAttention = struct {
             var qsa_mask: ?Array = null;
             if (w.indexer.enabled() and i < slot_states.len) {
                 if (slot_states[i]) |rt| {
-                    const entry = try rt.qsa.getOrPut(gpa, c.layer);
-                    if (!entry.found_existing) entry.value_ptr.* = .{};
-                    const xs = try g.sliceAxis(x, 0, idx, idx + 1);
-                    const off: c_int = @intCast(c.positions[i]);
-                    qsa_mask = try w.indexer.maskForSlot(g, xs, entry.value_ptr, off, s);
+                    if (co.len(hdl, c.layer) > c.positions[i]) {
+                        const entry = try rt.qsa.getOrPut(gpa, c.layer);
+                        if (!entry.found_existing) entry.value_ptr.* = .{};
+                        const xs = try g.sliceAxis(x, 0, idx, idx + 1);
+                        const off: c_int = @intCast(c.positions[i]);
+                        qsa_mask = try w.indexer.maskForSlot(g, xs, entry.value_ptr, off, s);
+                    }
                 }
             }
             if (qsa_mask) |qm| {
@@ -1552,6 +1554,20 @@ const LoopedQwen4Moe = struct {
             slot += 1;
         }
 
+        // Mixed-batch safety: if a batched decode combines T=1 and T=2 slots, keep pass-0 h for T=1 lanes!
+        var all_use_extra = true;
+        for (0..bu) |bi| {
+            if (slot_states[bi]) |rt| {
+                if (!rt.use_extra_passes) {
+                    all_use_extra = false;
+                    break;
+                }
+            }
+        }
+        const need_pass0_blend = run_extra and !all_use_extra and bu > 1;
+        const h_pass0_saved: ?Array = if (need_pass0_blend) try g.keep(h) else null;
+        defer if (h_pass0_saved) |hs| g.drop(hs);
+
         // 3. Extra recurrent core passes p = 1 .. T - 1 (skipped on dynamic T=1 slots!)
         if (run_extra) {
             const ws = &(w.workspace_entry orelse return error.MissingWeight);
@@ -1635,6 +1651,14 @@ const LoopedQwen4Moe = struct {
             }
             // Capture final core layer (e.g., layer 27) AFTER LoopCD so DFlash sees exact Coda input
             // (For mode 1 with coda present, coda[0].attn_in.mixed publishes it with zero extra compute.)
+            if (h_pass0_saved) |h0| {
+                var mask_vals: [MAX_LANES]bool = undefined;
+                for (0..bu) |bi| mask_vals[bi] = if (slot_states[bi]) |rt| rt.use_extra_passes else true;
+                const mask_arr = try g.fromSlice(bool, mask_vals[0..bu], &.{ b, 1, 1 });
+                const h_blended = try g.where(mask_arr, h, h0);
+                g.drop(h);
+                h = h_blended;
+            }
             if (n_core > 0 and run.capture_layers.len > 0 and !isPreTapMode(w.dflash_tap_mode) and !(w.dflash_tap_mode == 1 and n_coda > 0)) {
                 const last_core_phys: u32 = @intCast(n_pre + n_core - 1);
                 const next_hc: ?*const HcGate = if (n_coda > 0) &w.coda[0].attn_hc else null;
