@@ -930,9 +930,10 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                                             "passed": bool(passed),
                                             "grade_info": info,
                                             "completion_tokens": int(res.get("completion_tokens", 0)),
+                                            "finish_reason": res.get("finish_reason"),
                                         }
                                         best_rec = rec
-                                        if passed:
+                                        if passed and res.get("finish_reason") != "length":
                                             break
                                     assert best_rec is not None
                                     with done_lock:
@@ -950,7 +951,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                                             )
                                     return best_rec
 
-                                with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
+                                with concurrent.futures.ThreadPoolExecutor(max_workers=48) as pool:
                                     new_rows = list(pool.map(_gen_one, prepared_todo))
                                 n_nonempty = sum(1 for r in new_rows if int(r.get("completion_tokens") or 0) > 0)
                                 if n_nonempty < max(1, len(new_rows) // 2):
@@ -976,7 +977,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 # Ensure val rows aren't filtered out by refusal check, keep sup passed only
                 dataset_params = inspect.signature(build_dataset).parameters
                 dataset_options = {k: v for k, v in
-                                   (("elide_think_prob", 0.20), ("stop_only", True))
+                                   (("elide_think_prob", 0.20), ("stop_only", True), ("model_dir", model_dir))
                                    if k in dataset_params}
                 summary = build_dataset(
                     all_raw,
