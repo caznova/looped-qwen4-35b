@@ -14,16 +14,17 @@
 | `exp10_v2_t2_dyn_mf_only_dflash2` | Qwen Loop v2 + MF-only lm_head (14 MB, 0 trunk LoRA) + T=2 Dyn + DFlash2 | **72/100** | 38/50 | 34/50 | 53.52 tok/s (90.9) | 51.26 tok/s | 3.63 | 93/100 | 368.3 | 880.4s | 0/50 | 23.14 GB |
 | `exp11_v2_t2_dyn_dynlora2_dflash2` | Qwen Loop v2 + 3-LoRA + T=2 Dyn + Dynamic Route LoRA (mode=2: Thai->3L, Code->Fused+MF) + DFlash2 | **72/100** | 38/50 | 34/50 | 50.43 tok/s (88.4) | 47.17 tok/s | 3.59 | 95/100 | 349.0 | 910.5s | 0/50 | 23.18 GB |
 | `exp12_v1_t2_dyn_dynlora2_dflash2` | Qwen Loop v1 + 3-LoRA + T=2 Dyn + Dynamic Route LoRA (mode=2: Thai->3L, Code->Fused+MF) + DFlash2 | **74/100** | 39/50 | 35/50 | 49.58 tok/s (88.5) | 46.0 tok/s | 3.54 | 96/100 | 354.6 | 940.7s | 0/50 | 23.24 GB |
+| `exp13_stock_5bit_fused3_8bitmixed_nodrafter` | Stock 5-bit + Fused 3-LoRA (MF+Pi-Agent+Hermes, 8-bit mixed on 311 fused projs, built-in qwen4_exp, NO plugin/loop/drafter) | **76/100** | 40/50 | 36/50 | 43.1 tok/s (56.8) | 30.5 tok/s | — | 97/100 | 318.2 | 834.7s | 0/50 | 26.03 GB |
 
 ## Category Breakdown (100 Problems)
 
-| Category (n) | Stock T=1 | V1 T=3 ω=.15 | V1 T=3 +4L | V1 T=2 +2L | V1 T=2 +3L | V2 Pure | V2 +3L | V2 +MF | V2 DynLoRA2 | **V1 DynLoRA2** |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `code_bigcodebench_hard` (17) | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | **5** |
-| `code_humaneval_hard` (20) | 20 | 19 | 19 | 19 | 19 | 20 | 19 | 20 | 20 | **20** |
-| `code_mbpp_hard` (13) | 10 | 11 | 9 | 9 | 10 | 9 | 9 | 9 | 9 | **10** |
-| `thai_alevel_lang_soc` (8) | 3 | 1 | 4 | 4 | 5 | 3 | 3 | 3 | 3 | **5** |
-| `thai_alevel_math_sci` (12) | 8 | 5 | 8 | 8 | 9 | 9 | 9 | 9 | 9 | **9** |
-| `thai_ic_finance` (5) | 4 | 4 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | **5** |
-| `thai_mgsm_math` (10) | 6 | 6 | 10 | 10 | 9 | 9 | 10 | 10 | 10 | **9** |
-| `thai_tpat1_tgat` (15) | 12 | 13 | 12 | 12 | 11 | 11 | 11 | 11 | 11 | **11** |
+| Category (n) | Stock T=1 | V1 T=3 ω=.15 | V1 T=3 +4L | V1 T=2 +2L | V1 T=2 +3L | V2 Pure | V2 +3L | V2 +MF | V2 DynLoRA2 | V1 DynLoRA2 | **Stock 5b Fused 3L** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `code_bigcodebench_hard` (17) | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | **5** |
+| `code_humaneval_hard` (20) | 20 | 19 | 19 | 19 | 19 | 20 | 19 | 20 | 20 | 20 | **20** |
+| `code_mbpp_hard` (13) | 10 | 11 | 9 | 9 | 10 | 9 | 9 | 9 | 9 | 10 | **11** |
+| `thai_alevel_lang_soc` (8) | 3 | 1 | 4 | 4 | 5 | 3 | 3 | 3 | 3 | 5 | **3** |
+| `thai_alevel_math_sci` (12) | 8 | 5 | 8 | 8 | 9 | 9 | 9 | 9 | 9 | 9 | **9** |
+| `thai_ic_finance` (5) | 4 | 4 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | 5 | **5** |
+| `thai_mgsm_math` (10) | 6 | 6 | 10 | 10 | 9 | 9 | 10 | 10 | 10 | 9 | **10** |
+| `thai_tpat1_tgat` (15) | 12 | 13 | 12 | 12 | 11 | 11 | 11 | 11 | 11 | 11 | **13** |

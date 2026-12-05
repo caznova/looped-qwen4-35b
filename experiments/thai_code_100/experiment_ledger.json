@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-06T01:05:25+07:00",
+  "updated_at": "2026-12-06T06:11:59+07:00",
   "model_base": "Chungulus/Qwen4-35B-A3B-Uncensored-MLX-5bit",
   "loop_sidecar": "mlx_rlvr_t3/loop_adapter_mlx.safetensors",
   "drafter": "RadixArk/Qwen4-35B-A3B-Dflash2-mlx (8-bit/gs64, mode1 zero-compute post_next_attn_hc, block_size=5)",
@@ -303,6 +303,32 @@
       "cjk_thai": 0,
       "rss_gb": 23.24,
       "artifact": "thai_code_100_v1_t2_dyn_dynlora2_dflash.jsonl"
+    },
+    {
+      "run_id": "exp13_stock_5bit_fused3_8bitmixed_nodrafter",
+      "label": "Stock 5-bit + Fused 3-LoRA (MF+Pi-Agent+Hermes, 8-bit mixed on 311 fused projs, built-in qwen4_exp, NO plugin/loop/drafter)",
+      "passes": "T=1 (40 layers, native qwen4_exp + vision)",
+      "dynamic_t": false,
+      "dynamic_lora": 0,
+      "loras": [
+        "fused(multilingual_fix:1.0, pi_agent_kldpop:0.85, pi_hermes_concise:0.25, core_damp=1.0, requant=8bit)"
+      ],
+      "drafter": false,
+      "total_100": 76,
+      "thai_50": 40,
+      "code_50": 36,
+      "avg_decode_tps": 43.1,
+      "peak_decode_tps": 56.8,
+      "avg_al": null,
+      "part_a_temp0_tps": 39.13,
+      "part_a_temp06_tps": 30.5,
+      "elapsed_100_s": 834.7,
+      "clean_stop": 97,
+      "avg_tokens": 318.2,
+      "cjk_thai": 0,
+      "rss_gb": 26.03,
+      "notes": "Measured while production studio2:11234 had active concurrent traffic; solo idle decode ~51-57 tok/s. Full vision+tool_use preserved.",
+      "artifact": "thai_code_100_fused3_5bit_no_drafter.jsonl"
     }
   ],
   "by_category_100": {
@@ -317,7 +343,8 @@
       "v2_t2_dyn_svd3_hermes": 5,
       "v2_t2_dyn_mf_only": 5,
       "v2_t2_dyn_dynlora2": 5,
-      "v1_t2_dyn_dynlora2": 5
+      "v1_t2_dyn_dynlora2": 5,
+      "stock_5bit_fused3_nodrafter": 5
     },
     "code_humaneval_hard": {
       "n": 20,
@@ -330,7 +357,8 @@
       "v2_t2_dyn_svd3_hermes": 19,
       "v2_t2_dyn_mf_only": 20,
       "v2_t2_dyn_dynlora2": 20,
-      "v1_t2_dyn_dynlora2": 20
+      "v1_t2_dyn_dynlora2": 20,
+      "stock_5bit_fused3_nodrafter": 20
     },
     "code_mbpp_hard": {
       "n": 13,
@@ -343,7 +371,8 @@
       "v2_t2_dyn_svd3_hermes": 9,
       "v2_t2_dyn_mf_only": 9,
       "v2_t2_dyn_dynlora2": 9,
-      "v1_t2_dyn_dynlora2": 10
+      "v1_t2_dyn_dynlora2": 10,
+      "stock_5bit_fused3_nodrafter": 11
     },
     "thai_alevel_lang_soc": {
       "n": 8,
@@ -356,7 +385,8 @@
       "v2_t2_dyn_svd3_hermes": 3,
       "v2_t2_dyn_mf_only": 3,
       "v2_t2_dyn_dynlora2": 3,
-      "v1_t2_dyn_dynlora2": 5
+      "v1_t2_dyn_dynlora2": 5,
+      "stock_5bit_fused3_nodrafter": 3
     },
     "thai_alevel_math_sci": {
       "n": 12,
@@ -369,7 +399,8 @@
       "v2_t2_dyn_svd3_hermes": 9,
       "v2_t2_dyn_mf_only": 9,
       "v2_t2_dyn_dynlora2": 9,
-      "v1_t2_dyn_dynlora2": 9
+      "v1_t2_dyn_dynlora2": 9,
+      "stock_5bit_fused3_nodrafter": 9
     },
     "thai_ic_finance": {
       "n": 5,
@@ -382,7 +413,8 @@
       "v2_t2_dyn_svd3_hermes": 5,
       "v2_t2_dyn_mf_only": 5,
       "v2_t2_dyn_dynlora2": 5,
-      "v1_t2_dyn_dynlora2": 5
+      "v1_t2_dyn_dynlora2": 5,
+      "stock_5bit_fused3_nodrafter": 5
     },
     "thai_mgsm_math": {
       "n": 10,
@@ -395,7 +427,8 @@
       "v2_t2_dyn_svd3_hermes": 10,
       "v2_t2_dyn_mf_only": 10,
       "v2_t2_dyn_dynlora2": 10,
-      "v1_t2_dyn_dynlora2": 9
+      "v1_t2_dyn_dynlora2": 9,
+      "stock_5bit_fused3_nodrafter": 10
     },
     "thai_tpat1_tgat": {
       "n": 15,
@@ -408,7 +441,8 @@
       "v2_t2_dyn_svd3_hermes": 11,
       "v2_t2_dyn_mf_only": 11,
       "v2_t2_dyn_dynlora2": 11,
-      "v1_t2_dyn_dynlora2": 11
+      "v1_t2_dyn_dynlora2": 11,
+      "stock_5bit_fused3_nodrafter": 13
     }
   },
   "loop_sidecar_v2": "qwen4_35b_h200_v2/artifacts/mlx_rlvr_t3/loop_adapter_mlx.safetensors (mixer_source=core_exit)"

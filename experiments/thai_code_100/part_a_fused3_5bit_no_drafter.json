@@ -1,0 +1,107 @@
+{
+  "fused3_t0": {
+    "rss_gb": 23.07,
+    "avg_decode": 39.13,
+    "rows": [
+      {
+        "task": "chat_short",
+        "tok": 616,
+        "prefill": 63.4,
+        "decode": 37.4
+      },
+      {
+        "task": "code_merge",
+        "tok": 234,
+        "prefill": 172.9,
+        "decode": 41.4
+      },
+      {
+        "task": "code_algo",
+        "tok": 583,
+        "prefill": 226.0,
+        "decode": 40.1
+      },
+      {
+        "task": "math_gsm",
+        "tok": 322,
+        "prefill": 241.5,
+        "decode": 41.1
+      },
+      {
+        "task": "thai_tech",
+        "tok": 768,
+        "prefill": 178.7,
+        "decode": 35.0
+      },
+      {
+        "task": "thai_mgsm",
+        "tok": 418,
+        "prefill": 239.2,
+        "decode": 41.1
+      },
+      {
+        "task": "thai_logic",
+        "tok": 231,
+        "prefill": 247.7,
+        "decode": 37.8
+      }
+    ]
+  },
+  "fused3_t06": {
+    "rss_gb": 23.07,
+    "avg_decode": 30.5,
+    "rows": [
+      {
+        "task": "chat_short",
+        "tok": 623,
+        "prefill": 171.0,
+        "decode": 28.9
+      },
+      {
+        "task": "code_merge",
+        "tok": 95,
+        "prefill": 163.1,
+        "decode": 34.1
+      },
+      {
+        "task": "code_algo",
+        "tok": 768,
+        "prefill": 198.1,
+        "decode": 29.2
+      },
+      {
+        "task": "math_gsm",
+        "tok": 315,
+        "prefill": 204.5,
+        "decode": 29.1
+      },
+      {
+        "task": "thai_tech",
+        "tok": 768,
+        "prefill": 108.8,
+        "decode": 30.0
+      },
+      {
+        "task": "thai_mgsm",
+        "tok": 356,
+        "prefill": 210.1,
+        "decode": 31.1
+      },
+      {
+        "task": "thai_logic",
+        "tok": 281,
+        "prefill": 211.3,
+        "decode": 31.1
+      }
+    ]
+  },
+  "bench100_perf": {
+    "elapsed_s": 834.7,
+    "rss_gb": 26.03,
+    "avg_decode_tps": 43.1,
+    "peak_decode_tps": 56.8,
+    "code_pass": 36,
+    "code_total": 50,
+    "cjk_thai": 0
+  }
+}

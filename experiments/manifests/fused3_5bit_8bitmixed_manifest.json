@@ -1,0 +1,58 @@
+{
+  "format": "mlx_fused_hf_loras_v1",
+  "base_model": "/Users/acaz/.mlx-serve/models/Chungulus/Qwen4-35B-A3B-Uncensored-MLX-5bit",
+  "out_dir": "/Users/acaz/.mlx-serve/models/Fused/Qwen4-35B-A3B-Uncensored-Fused3LoRA-MLX-5bit",
+  "default_bits": 5,
+  "requant_bits": 8,
+  "group_size": 64,
+  "mode": "affine",
+  "fused_projections": 311,
+  "promoted_sibling_projections": 0,
+  "rewritten_shards": [
+    "model-00019-of-00033.safetensors",
+    "model-00020-of-00033.safetensors",
+    "model-00027-of-00033.safetensors",
+    "model-00028-of-00033.safetensors",
+    "model-00031-of-00033.safetensors",
+    "model-00032-of-00033.safetensors",
+    "model-00033-of-00033.safetensors"
+  ],
+  "untouched_symlinked_shards": 26,
+  "mean_rel_delta": 0.004291,
+  "max_rel_delta": 0.303801,
+  "mean_requant_rel_rmse": 0.009394,
+  "max_requant_rel_rmse": 0.01372,
+  "elapsed_s": 3.81,
+  "adapters": [
+    {
+      "r": 29,
+      "lora_alpha": 29.0,
+      "peft_scale": 1.0,
+      "num_pairs": 1,
+      "name": "multilingual_fix",
+      "dir": "/Users/acaz/looped-qwen4-35b/hf_loras/multilingual_fix",
+      "weight": 1.0,
+      "effective_scale": 1.0
+    },
+    {
+      "r": 16,
+      "lora_alpha": 16.0,
+      "peft_scale": 1.0,
+      "num_pairs": 190,
+      "name": "pi_agent_kldpop",
+      "dir": "/Users/acaz/looped-qwen4-35b/hf_loras/pi_agent_kldpop",
+      "weight": 0.85,
+      "effective_scale": 0.85
+    },
+    {
+      "r": 32,
+      "lora_alpha": 64.0,
+      "peft_scale": 2.0,
+      "num_pairs": 250,
+      "name": "pi_hermes_concise",
+      "dir": "/Users/acaz/looped-qwen4-35b/hf_loras/pi_hermes_concise",
+      "weight": 0.25,
+      "effective_scale": 0.5
+    }
+  ]
+}
