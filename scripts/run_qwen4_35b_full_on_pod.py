@@ -122,7 +122,13 @@ def _write_jsonl(path: Path, rows: Sequence[Dict[str, Any]]) -> None:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
 
-def _wait_vllm_ready(base_url: str, proc: subprocess.Popen, log_file: Path, timeout_s: float = 600.0) -> bool:
+def _wait_vllm_ready(
+    base_url: str,
+    proc: subprocess.Popen,
+    log_file: Path,
+    timeout_s: float = 600.0,
+    expected_model: Optional[str] = None,
+) -> bool:
     t0 = time.monotonic()
     while time.monotonic() - t0 < timeout_s:
         if proc.poll() is not None:
@@ -130,7 +136,12 @@ def _wait_vllm_ready(base_url: str, proc: subprocess.Popen, log_file: Path, time
         try:
             with urllib.request.urlopen(f"{base_url.rstrip('/')}/models", timeout=5) as r:
                 if r.status == 200:
-                    return True
+                    if expected_model is None:
+                        return True
+                    body = json.loads(r.read().decode("utf-8"))
+                    ids = {str(m.get("id")) for m in (body.get("data") or []) if isinstance(m, dict)}
+                    if expected_model in ids:
+                        return True
         except Exception:
             pass
         time.sleep(3.0)
@@ -224,7 +235,7 @@ class VLLMServerSession:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-            if _wait_vllm_ready(self.base_url, self.proc, self.log_file, timeout_s=600.0):
+            if _wait_vllm_ready(self.base_url, self.proc, self.log_file, timeout_s=600.0, expected_model=self.served_name):
                 _log(f"vLLM ready at {self.base_url}", self.main_log)
                 return self
             _stop_proc_tree(self.proc)
@@ -702,7 +713,7 @@ def _eval_arm_via_vllm(
     with VLLMServerSession(
         model_dir,
         served_name="qwen4-eval",
-        port=8001,
+        port=18001,
         max_model_len=16384,
         extra_env=extra_env,
         log_file=arm_dir / "vllm.log",
