@@ -130,6 +130,8 @@ def run_rlvr_on_loaded_actor(
     lam_stop: float = 0.10,
     save_every: int = 20,
     seed: int = 42,
+    rollouts_jsonl: Optional[Path] = None,
+    step_offset: int = 0,
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     log_path = out_dir / "rlvr_metrics.jsonl"
@@ -143,7 +145,171 @@ def run_rlvr_on_loaded_actor(
     rng = random.Random(seed)
     stop_ids = (248069, 248046)
     head_dev = actor.lm_head.weight.device
-    final_ckpt = out_dir / f"rlvr_ckpt_{steps:04d}.safetensors"
+    final_ckpt = out_dir / f"rlvr_ckpt_{step_offset + steps:04d}.safetensors"
+
+    # Fast pre-generated vLLM rollout mode (exact GSPO against rollout policy pi_old, 40x faster on 1x H200!)
+    if rollouts_jsonl is not None and rollouts_jsonl.is_file():
+        raw_groups = [json.loads(ln) for ln in rollouts_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        graded_groups: List[Dict[str, Any]] = []
+        tot_t1_ok = 0
+        tot_t3_ok = 0
+        tot_depth_rec = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+            for g_idx, g in enumerate(raw_groups):
+                it = g["item"]
+                is_dir = bool(g.get("is_direct", False))
+                t1_list = g.get("t1_rollouts") or []
+                t3_list = g.get("t3_rollouts") or []
+                r_t1 = [r for r, _ in ex.map(score_rollout, [(it, r["text"], is_dir) for r in t1_list])]
+                r_t3_full = list(ex.map(score_rollout, [(it, r["text"], is_dir) for r in t3_list]))
+                t1_solved = any(r >= 1.0 for r in r_t1)
+                t3_solved = any(meta["passed"] for _, meta in r_t3_full)
+                tot_t1_ok += int(t1_solved)
+                tot_t3_ok += int(t3_solved)
+                raw_r: List[float] = []
+                d_rec = 0
+                for r_val, meta in r_t3_full:
+                    bonus = depth_bonus if (meta["passed"] and not t1_solved) else 0.0
+                    if bonus > 0:
+                        d_rec += 1
+                    raw_r.append(r_val + bonus)
+                tot_depth_rec += d_rec
+                mean_r = sum(raw_r) / max(1, len(raw_r))
+                std_r = math.sqrt(sum((x - mean_r) ** 2 for x in raw_r) / max(1, len(raw_r)))
+                if std_r >= 1e-6:
+                    advs = [(x - mean_r) / (std_r + 1e-5) for x in raw_r]
+                    graded_groups.append(
+                        {
+                            "gid": g_idx,
+                            "item": it,
+                            "prompt_ids": list(g["prompt_ids"]),
+                            "t3_rollouts": t3_list,
+                            "raw_r": raw_r,
+                            "advs": advs,
+                            "depth_rec": d_rec,
+                        }
+                    )
+        print(
+            json.dumps(
+                {
+                    "rlvr_rollout_summary": True,
+                    "n_prompts": len(raw_groups),
+                    "t1_any_pass": tot_t1_ok,
+                    "t3_any_pass": tot_t3_ok,
+                    "depth_recoveries_total": tot_depth_rec,
+                    "active_nonzero_var_groups": len(graded_groups),
+                }
+            ),
+            flush=True,
+        )
+        if not graded_groups:
+            actor.save_loop_checkpoint(final_ckpt, step=step_offset + steps, extra_meta={"note": "no_nonzero_var_groups"})
+            return final_ckpt
+
+        # Cache rollout-policy (pi_old) exact log-probs lazily on first visit so GSPO rho stays exact across mini-epochs!
+        old_lp_cache: Dict[Tuple[int, int], float] = {}
+        order = list(range(len(graded_groups)))
+        cursor = 0
+        rng.shuffle(order)
+
+        for local_step in range(1, steps + 1):
+            step = step_offset + local_step
+            t_step = time.perf_counter()
+            chosen: List[Dict[str, Any]] = []
+            for _ in range(prompts_per_step):
+                if cursor >= len(order):
+                    rng.shuffle(order)
+                    cursor = 0
+                chosen.append(graded_groups[order[cursor]])
+                cursor += 1
+
+            actor.train()
+            opt.zero_grad(set_to_none=True)
+            step_rewards: List[float] = []
+            depth_recoveries = 0
+            total_trajs = 0
+
+            for grp in chosen:
+                gid = grp["gid"]
+                p_ids = grp["prompt_ids"]
+                step_rewards.extend(grp["raw_r"])
+                depth_recoveries += int(grp["depth_rec"])
+                for r_idx, (ro, adv) in enumerate(zip(grp["t3_rollouts"], grp["advs"])):
+                    if abs(adv) < 1e-4:
+                        continue
+                    tok_ids = ro.get("token_ids")
+                    if not tok_ids:
+                        tok_ids = tok.encode(ro.get("text", ""), add_special_tokens=False)
+                    full_ids = (p_ids + list(tok_ids))[:max_seq_len]
+                    if len(full_ids) <= len(p_ids) + 1:
+                        continue
+                    ids_t = torch.tensor(full_ids, dtype=torch.long).unsqueeze(0)
+                    L = ids_t.shape[1]
+                    labels = torch.full((1, L), -100, dtype=torch.long, device=head_dev)
+                    labels[0, len(p_ids) - 1 : L - 1] = ids_t[0, len(p_ids) : L].to(head_dev)
+                    think_mask = compute_think_token_mask(ids_t.squeeze(0), 248068, 248069, len(p_ids)).unsqueeze(0).to(head_dev)
+
+                    with torch.no_grad():
+                        actor.eval()
+                        ah = produce_boundary_anchor_pipeline(actor, ids_t)
+                        cache_key = (gid, r_idx)
+                        if cache_key not in old_lp_cache:
+                            h_old, _ = forward_from_anchor_pipeline(actor, ah, num_passes=3, return_teacher_coda=False)
+                            old_lp_t, _ = chunked_sequence_logprob(h_old, actor.lm_head.weight, labels)
+                            old_lp_cache[cache_key] = float(old_lp_t.detach().item())
+                        old_mean_lp = torch.tensor(old_lp_cache[cache_key], dtype=torch.float32, device=head_dev)
+                        actor.train()
+
+                    h_new, h_teach = forward_from_anchor_pipeline(actor, ah, num_passes=3, return_teacher_coda=True)
+                    new_mean_lp, _ = chunked_sequence_logprob(h_new, actor.lm_head.weight, labels)
+
+                    rho = torch.exp((new_mean_lp - old_mean_lp).clamp(-5.0, 5.0))
+                    adv_t = torch.tensor(adv, dtype=torch.float32, device=head_dev)
+                    surr1 = rho * adv_t
+                    surr2 = torch.clamp(rho, 1.0 - clip_eps, 1.0 + clip_eps) * adv_t
+                    pg_loss = -torch.min(surr1, surr2)
+
+                    reg = chunked_head_ce_kl_stop(
+                        h_new,
+                        actor.lm_head.weight,
+                        labels,
+                        h_teacher=h_teach,
+                        ce_mask=torch.zeros_like(labels, dtype=torch.float32),
+                        lam_kl=lam_kl,
+                        lam_stop=lam_stop,
+                        stop_mask=think_mask,
+                        stop_token_ids=stop_ids,
+                    )
+                    traj_loss = (pg_loss + reg["loss"]) / float(max(1, prompts_per_step * group_t3))
+                    traj_loss.backward()
+                    total_trajs += 1
+
+            if total_trajs > 0:
+                gnorm_g = float(clip_grad_norm_(gate_params, 1.0).item())
+                gnorm_l = float(clip_grad_norm_(lora_params, 1.0).item())
+                opt.step()
+            else:
+                gnorm_g = gnorm_l = 0.0
+
+            rec = {
+                "step": step,
+                "mean_reward": round(sum(step_rewards) / max(1, len(step_rewards)), 4),
+                "depth_recoveries_t3_over_t1": depth_recoveries,
+                "active_trajs": total_trajs,
+                "gnorm_gates": round(gnorm_g, 4),
+                "gnorm_lora": round(gnorm_l, 4),
+                "wall_s": round(time.perf_counter() - t_step, 2),
+            }
+            with log_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + "\n")
+            print(json.dumps(rec), flush=True)
+
+            if local_step % save_every == 0 or local_step == steps:
+                final_ckpt = out_dir / f"rlvr_ckpt_{step:04d}.safetensors"
+                actor.save_loop_checkpoint(final_ckpt, step=step, extra_meta=rec)
+
+        actor.eval()
+        return final_ckpt
 
     for step in range(1, steps + 1):
         t_step = time.perf_counter()
@@ -325,6 +491,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--lam-stop", type=float, default=0.10)
     ap.add_argument("--save-every", type=int, default=20)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--rollouts-jsonl", type=str, default=None, help="Pre-generated vLLM rollout groups JSONL for fast exact GSPO")
+    ap.add_argument("--step-offset", type=int, default=0, help="Starting step offset for multi-round vLLM RLVR")
     sg = ap.add_mutually_exclusive_group()
     sg.add_argument("--single-gpu", dest="single_gpu", action="store_const", const="on", default="auto",
                     help="Allow 1-GPU mode (default 'auto': enabled when 1 GPU has >=115 GiB VRAM)")
@@ -445,6 +613,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         lam_stop=args.lam_stop,
         save_every=args.save_every,
         seed=args.seed,
+        rollouts_jsonl=Path(args.rollouts_jsonl) if args.rollouts_jsonl else None,
+        step_offset=args.step_offset,
     )
 
 

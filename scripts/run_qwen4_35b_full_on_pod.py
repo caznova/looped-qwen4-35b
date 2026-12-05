@@ -1088,53 +1088,177 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             state["artifacts"]["best_ctrl_ckpt"] = str(best_ctrl) if best_ctrl else None
             _mark("stage1_v4_sft_and_control", "done", best_sft=str(best_sft), best_ctrl=str(best_ctrl))
 
-        # Phase 4: stage2_rlvr
+        # Phase 4: stage2_rlvr (2-round vLLM-accelerated Depth-Contrastive GSPO RLVR on 1x H200)
         if not _done("stage2_rlvr"):
             if args.skip_rlvr:
                 _mark("stage2_rlvr", "done", skipped=True)
             else:
                 _mark("stage2_rlvr", "running")
                 best_sft = Path(state["artifacts"]["best_sft_ckpt"])
-                _run_cmd(
-                    [
-                        sys.executable,
-                        "scripts/train_fp8_rlvr.py",
-                        "--preset",
-                        "qwen4-35b-a3b",
-                        "--single-gpu",
-                        "--model-path",
-                        str(model_dir),
-                        "--init-ckpt",
-                        str(best_sft),
-                        "--prompts-jsonl",
-                        str(prompts_dir / "rlvr_hard_prompts.jsonl"),
-                        "--out-dir",
-                        str(rlvr_dir),
-                        "--steps",
-                        str(args.rlvr_steps),
-                        "--prompts-per-step",
-                        "2",
-                        "--group-t3",
-                        "4",
-                        "--group-t1",
-                        "2",
-                        "--max-gen-tokens",
-                        "2048",
-                        "--max-seq-len",
-                        str(args.max_seq_len),
-                        "--save-every",
-                        "20",
-                    ],
-                    cwd=repo_dir,
-                    env={"PYTHONPATH": str(repo_dir / "src")},
-                    log_path=log_path,
-                    dry_run=args.dry_run,
-                )
-                best_rlvr = (
-                    rlvr_dir / f"rlvr_ckpt_{args.rlvr_steps:04d}.safetensors"
-                    if args.dry_run
-                    else _pick_latest_checkpoint(rlvr_dir, "rlvr_ckpt_*.safetensors")
-                )
+                if args.dry_run:
+                    _log("[Phase 4] DRY RUN: 2-round vLLM-accelerated GSPO RLVR", log_path)
+                    best_rlvr: Optional[Path] = rlvr_dir / f"rlvr_ckpt_{args.rlvr_steps:04d}.safetensors"
+                else:
+                    from transformers import AutoTokenizer
+
+                    rlvr_dir.mkdir(parents=True, exist_ok=True)
+                    rlvr_prompts = _read_jsonl(prompts_dir / "rlvr_hard_prompts.jsonl")
+                    tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
+                    prepared_rlvr: List[Tuple[Dict[str, Any], str, List[int]]] = []
+                    for it in rlvr_prompts:
+                        eff = _norm_qwen4_effort(str(it.get("effort") or it.get("qwen_effort") or "xhigh"))
+                        prepared_rlvr.append((it, eff, _render_prompt_ids(tok, it, eff)))
+
+                    def _collect_vllm_rollouts(
+                        tag: str,
+                        extra_env: Dict[str, str],
+                        n_samples: int,
+                        temperature: float,
+                        max_tok: int,
+                    ) -> Dict[str, List[Dict[str, Any]]]:
+                        out_map: Dict[str, List[Dict[str, Any]]] = {}
+                        with VLLMServerSession(
+                            model_dir,
+                            served_name=f"qwen4-rlvr-{tag}",
+                            port=8002,
+                            max_model_len=16384,
+                            extra_env=extra_env,
+                            log_file=rlvr_dir / f"vllm_{tag}.log",
+                            main_log=log_path,
+                        ) as srv:
+                            jobs: List[Tuple[str, str, List[int], int]] = []
+                            for it, eff, pids in prepared_rlvr:
+                                for s_idx in range(n_samples):
+                                    jobs.append((str(it["id"]), eff, pids, s_idx))
+
+                            def _one_ro(job: Tuple[str, str, List[int], int]) -> Tuple[str, Dict[str, Any]]:
+                                pid_str, eff, pids, _ = job
+                                res = _query_chat_completion(
+                                    srv.base_url,
+                                    srv.served_name,
+                                    [],
+                                    effort=eff,
+                                    temperature=temperature,
+                                    max_tokens=max_tok,
+                                    timeout_s=300.0,
+                                    prompt_ids=pids,
+                                )
+                                raw_ans = res["answer"]
+                                raw_th = res.get("reasoning")
+                                text_out = (
+                                    f"{raw_th}\n</think>\n\n{raw_ans}"
+                                    if (eff != "direct" and raw_th is not None)
+                                    else raw_ans
+                                )
+                                return pid_str, {
+                                    "text": text_out,
+                                    "completion_tokens": int(res.get("completion_tokens") or 0),
+                                    "finish_reason": res.get("finish_reason"),
+                                }
+
+                            t0_ro = time.monotonic()
+                            with concurrent.futures.ThreadPoolExecutor(max_workers=24) as pool:
+                                for pid_str, rec in pool.map(_one_ro, jobs):
+                                    out_map.setdefault(pid_str, []).append(rec)
+                            tot_tok = sum(r["completion_tokens"] for lst in out_map.values() for r in lst)
+                            dt_ro = max(1e-3, time.monotonic() - t0_ro)
+                            _log(
+                                f"[Phase 4:{tag}] Collected {len(jobs)} rollouts ({tot_tok} tok, {tot_tok/dt_ro:.1f} tok/s)",
+                                log_path,
+                            )
+                        return out_map
+
+                    # Step A: Reference T=1 rollouts (cached once across rounds)
+                    ref_t1_path = rlvr_dir / "ref_t1_rollouts.json"
+                    if ref_t1_path.is_file():
+                        t1_map = json.loads(ref_t1_path.read_text(encoding="utf-8"))
+                    else:
+                        t1_map = _collect_vllm_rollouts("ref_t1", {}, n_samples=2, temperature=0.6, max_tok=2048)
+                        ref_t1_path.write_text(json.dumps(t1_map) + "\n", encoding="utf-8")
+
+                    # Step B: 2 on-policy rounds (each 400 T=3 vLLM rollouts + half of rlvr_steps exact GSPO updates)
+                    n_rounds = 2 if args.rlvr_steps >= 40 else 1
+                    steps_per_round = max(1, args.rlvr_steps // n_rounds)
+                    cur_ckpt = best_sft
+                    step_off = 0
+                    for r_idx in range(1, n_rounds + 1):
+                        r_steps = (args.rlvr_steps - step_off) if r_idx == n_rounds else steps_per_round
+                        r_target_ckpt = rlvr_dir / f"rlvr_ckpt_{step_off + r_steps:04d}.safetensors"
+                        if r_target_ckpt.is_file():
+                            cur_ckpt = r_target_ckpt
+                            step_off += r_steps
+                            continue
+                        ro_path = rlvr_dir / f"round{r_idx}_rollouts.jsonl"
+                        if not ro_path.is_file():
+                            t3_map = _collect_vllm_rollouts(
+                                f"round{r_idx}_t3",
+                                {
+                                    "VLLM_LOOPED_CKPT": str(cur_ckpt),
+                                    "VLLM_LOOPED_CONTROL_T1": "0",
+                                    "VLLM_LOOPED_NUM_PASSES": "3",
+                                    "VLLM_LOOPED_CD_OMEGA": "0.0",
+                                },
+                                n_samples=4,
+                                temperature=0.7,
+                                max_tok=2048,
+                            )
+                            group_rows: List[Dict[str, Any]] = []
+                            for it, eff, pids in prepared_rlvr:
+                                pid_str = str(it["id"])
+                                group_rows.append(
+                                    {
+                                        "item": it,
+                                        "prompt_ids": pids,
+                                        "is_direct": eff == "direct",
+                                        "t3_rollouts": t3_map.get(pid_str, []),
+                                        "t1_rollouts": t1_map.get(pid_str, []),
+                                    }
+                                )
+                            _write_jsonl(ro_path, group_rows)
+                        _run_cmd(
+                            [
+                                sys.executable,
+                                "scripts/train_fp8_rlvr.py",
+                                "--preset",
+                                "qwen4-35b-a3b",
+                                "--single-gpu",
+                                "--model-path",
+                                str(model_dir),
+                                "--init-ckpt",
+                                str(cur_ckpt),
+                                "--prompts-jsonl",
+                                str(prompts_dir / "rlvr_hard_prompts.jsonl"),
+                                "--rollouts-jsonl",
+                                str(ro_path),
+                                "--out-dir",
+                                str(rlvr_dir),
+                                "--steps",
+                                str(r_steps),
+                                "--step-offset",
+                                str(step_off),
+                                "--prompts-per-step",
+                                "2",
+                                "--group-t3",
+                                "4",
+                                "--group-t1",
+                                "2",
+                                "--max-gen-tokens",
+                                "2048",
+                                "--max-seq-len",
+                                str(args.max_seq_len),
+                                "--save-every",
+                                "20",
+                                "--seed",
+                                str(42 + r_idx * 101),
+                            ],
+                            cwd=repo_dir,
+                            env={"PYTHONPATH": str(repo_dir / "src")},
+                            log_path=log_path,
+                            dry_run=args.dry_run,
+                        )
+                        cur_ckpt = r_target_ckpt
+                        step_off += r_steps
+                    best_rlvr = _pick_latest_checkpoint(rlvr_dir, "rlvr_ckpt_*.safetensors")
                 if not args.dry_run and best_rlvr is not None:
                     _copy_ckpt_bundle(best_rlvr, artifacts_dir / "stage2_rlvr")
                     if (rlvr_dir / "rlvr_metrics.jsonl").is_file():
