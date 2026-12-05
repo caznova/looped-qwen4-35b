@@ -329,6 +329,8 @@ def run_h200_preflight_gate(
 
 
 def cosine_lr_mult(step: int, total_steps: int, warmup_steps: int, min_ratio: float = 0.1) -> float:
+    if step < 0:
+        return 0.0  # delayed Phase-B schedule has not started: never hand the optimizer a negative LR
     if step < warmup_steps:
         return float(step + 1) / float(max(1, warmup_steps))
     prog = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
@@ -388,6 +390,12 @@ def parse_args(argv=None) -> argparse.Namespace:
         default=None,
         help="Reference hidden dim for sqrt(h_ref/out_dim) spectral LoRA-LR balancing (default: base model hidden_size, 2560 / 2048)",
     )
+    ap.add_argument(
+        "--mixer-source",
+        choices=["layer_tap", "core_exit"],
+        default=None,
+        help="Cross-pass mixer source (preset: layer_tap for qwen4-exp / core_exit for qwen4-35b-a3b: faster, zero tap memory)",
+    )
     ap.add_argument("--eval-every", type=int, default=50)
     ap.add_argument("--abort-check-step", type=int, default=75)
     ap.add_argument("--abort-min-loop-gain", type=float, default=0.01)
@@ -409,6 +417,7 @@ def parse_args(argv=None) -> argparse.Namespace:
             "coda_lora_layers": "coda_lora_layers",
             "gate_lora_rank": "gate_lora_rank",
             "mixer_layers": "mixer_layers",
+            "mixer_source": "mixer_source",
         },
     )
     args.delta_rms_match = bool(args.delta_rms_match)
@@ -433,12 +442,21 @@ def main() -> None:
     from looped_qwen_next.anchor_store import load_qwen4_fp8_causal_lm_selective
 
     vram_gib = (torch.cuda.get_device_properties(device).total_memory / (1024**3)) if device.type == "cuda" else 0.0
+    # 40L Qwen4-35B-A3B suffix layers are ~half the size of Flash-Next's 48L stack (~44 GiB vs ~88 GiB), so >=75 GiB
+    # GPUs (80 GB H100, 141 GB H200) can pin ALL suffix expert layers; Flash-Next still needs >=125 GiB (H200/B200).
+    n_layers_cfg = preset.num_hidden_layers
+    try:
+        raw_cfg = json.loads((Path(args.model_path) / "config.json").read_text(encoding="utf-8"))
+        n_layers_cfg = int(raw_cfg.get("text_config", raw_cfg).get("num_hidden_layers", n_layers_cfg))
+    except (OSError, ValueError, TypeError):
+        pass  # remote HF repo id or unreadable config.json: fall back to the preset depth
+    pin_all_floor = 75.0 if n_layers_cfg <= 40 else 125.0
     pin_spec = args.pin_layers
     if pin_spec == "auto":
-        # >=125 GiB H200/B200 pins all 32 suffix layers (87.9 GiB, ~53 GiB free); 90-110 GiB RTX PRO 6000 / H100 NVL
-        # pins looped core L16..31 (40.2 GiB + 9 GiB stem = 49.2 GiB, ~45 GiB free) per CUDA_MXFP4_TRAINING_ACCELERATION.md!
-        pin_spec = "all" if (device.type != "cuda" or vram_gib >= 125.0) else f"{args.core_start}-{args.core_end - 1}"
-    print(f"[sft-init] device={device} vram_gib={vram_gib:.1f} pin_layers={pin_spec}", flush=True)
+        # >=pin_all_floor GiB pins all suffix layers; 90-110 GiB RTX PRO 6000 / H100 NVL pins looped core only
+        # (40.2 GiB + 9 GiB stem = 49.2 GiB, ~45 GiB free) per CUDA_MXFP4_TRAINING_ACCELERATION.md!
+        pin_spec = "all" if (device.type != "cuda" or vram_gib >= pin_all_floor) else f"{args.core_start}-{args.core_end - 1}"
+    print(f"[sft-init] device={device} vram_gib={vram_gib:.1f} layers={n_layers_cfg} pin_all_floor={pin_all_floor:.1f} pin_layers={pin_spec} mixer_source={args.mixer_source}", flush=True)
     print(
         f"[sft-init] preset={preset.name} core=[{args.core_start},{args.core_end}) mixers={args.mixer_layers} "
         f"coda_lora_layers={args.coda_lora_layers} gate_lora_rank={args.gate_lora_rank} "
@@ -488,6 +506,7 @@ def main() -> None:
         loop_cd_ref="first",
         delta_rms_match=bool(args.delta_rms_match),
         anchor_dropout=float(args.anchor_dropout),
+        mixer_source=str(args.mixer_source),
         hidden_size=model_hidden,
         hc_count=model_hc,
     )
@@ -505,6 +524,7 @@ def main() -> None:
                 "gate_lora_rank": loop_cfg.gate_lora_rank,
                 "delta_rms_match": loop_cfg.delta_rms_match,
                 "anchor_dropout": loop_cfg.anchor_dropout,
+                "mixer_source": loop_cfg.mixer_source,
                 "hidden_size": loop_cfg.hidden_size,
                 "hc_count": loop_cfg.hc_count,
             },
@@ -559,6 +579,7 @@ def main() -> None:
 
     model.train()
     rng = random.Random(args.seed + 100)
+    best_val_nll = float("inf")
 
     for step in range(1, args.steps + 1):
         t_step = time.perf_counter()
@@ -666,9 +687,20 @@ def main() -> None:
             row_log.update({k: round(v, 5) for k, v in val_metrics.items()})
             ckpt_file = out_dir / f"ckpt_{step:04d}.safetensors"
             model.save_loop_checkpoint(ckpt_file, step=step, extra_meta={"val": val_metrics})
+            model.save_alesha_v3_checkpoint(out_dir / f"ckpt_{step:04d}_alesha_v3.safetensors", step=step, extra_meta={"val": val_metrics})
+            # Track the best held-out NLL (prefer the deepest T=3 pass) and persist it for the export pipeline.
+            cur_val_nll = float(val_metrics.get("nll_t3", val_metrics.get("nll_t2", float("inf"))))
+            if cur_val_nll < best_val_nll:
+                best_val_nll = cur_val_nll
+                model.save_loop_checkpoint(out_dir / "ckpt_best.safetensors", step=step, extra_meta={"val": val_metrics})
+                model.save_alesha_v3_checkpoint(out_dir / "ckpt_best_alesha_v3.safetensors", step=step, extra_meta={"val": val_metrics})
+                print(f"[val-best] step={step} best_val_nll={best_val_nll:.5f}", flush=True)
+            if step == args.steps:
+                model.save_loop_checkpoint(out_dir / "ckpt_final.safetensors", step=step, extra_meta={"val": val_metrics})
+                model.save_alesha_v3_checkpoint(out_dir / "ckpt_final_alesha_v3.safetensors", step=step, extra_meta={"val": val_metrics})
             if device.type == "cuda":
                 torch.cuda.empty_cache()
-            if not args.control_t1 and step == args.abort_check_step:
+            if val_metrics and not args.control_t1 and step == args.abort_check_step:
                 if val_metrics["loop_gain_t2"] < args.abort_min_loop_gain:
                     with log_file.open("a", encoding="utf-8") as f:
                         f.write(json.dumps(row_log) + "\n")

@@ -108,6 +108,20 @@ def score_rollout(args: Tuple[Dict[str, Any], str, bool]) -> Tuple[float, Dict[s
     reward = 1.0 if (ok and mode_ok) else (0.05 if mode_ok else 0.0)
     return reward, {"passed": bool(ok and mode_ok), "mode_ok": mode_ok, "info": info}
 
+def zscore_group_advs(raw_r: Sequence[float], base_r: Sequence[float]) -> Tuple[float, List[float]]:
+    """GSPO group z-scoring: center on the bonused mean but scale by the UN-bonused spread.
+
+    Dividing by the std of the bonused rewards cancels the depth-recovery bonus within a group (the bonus
+    raises the winners' reward *and* inflates the very std it gets divided by), so `std_r` must be computed
+    from the un-bonused `base_r` rewards. Returns `(std_r, advs)`; `std_r == 0.0` for zero-variance groups.
+    """
+    n = max(1, len(raw_r))
+    mean_r = sum(raw_r) / n
+    nb = max(1, len(base_r))
+    mean_b = sum(base_r) / nb
+    std_r = math.sqrt(sum((x - mean_b) ** 2 for x in base_r) / nb)
+    return std_r, [(x - mean_r) / (std_r + 1e-5) for x in raw_r]
+
 
 def run_rlvr_on_loaded_actor(
     actor: LoopedQwen4Exp,
@@ -174,10 +188,9 @@ def run_rlvr_on_loaded_actor(
                         d_rec += 1
                     raw_r.append(r_val + bonus)
                 tot_depth_rec += d_rec
-                mean_r = sum(raw_r) / max(1, len(raw_r))
-                std_r = math.sqrt(sum((x - mean_r) ** 2 for x in raw_r) / max(1, len(raw_r)))
+                # Z-score against the UN-bonused spread: dividing by the bonused std would cancel the bonus.
+                std_r, advs = zscore_group_advs(raw_r, [r_val for r_val, _ in r_t3_full])
                 if std_r >= 1e-6:
-                    advs = [(x - mean_r) / (std_r + 1e-5) for x in raw_r]
                     graded_groups.append(
                         {
                             "gid": g_idx,
@@ -387,12 +400,11 @@ def run_rlvr_on_loaded_actor(
                 raw_r.append(r_val + bonus)
             step_rewards.extend(raw_r)
 
-            mean_r = sum(raw_r) / max(1, len(raw_r))
-            std_r = math.sqrt(sum((x - mean_r) ** 2 for x in raw_r) / max(1, len(raw_r)))
+            # Z-score against the UN-bonused spread: dividing by the bonused std would cancel the bonus.
+            std_r, advs = zscore_group_advs(raw_r, [r_val for r_val, _ in r_t3_full])
             if std_r < 1e-6:
                 continue
 
-            advs = [(x - mean_r) / (std_r + 1e-5) for x in raw_r]
             for smp, adv in zip(sub_t3, advs):
                 if abs(adv) < 1e-4:
                     continue

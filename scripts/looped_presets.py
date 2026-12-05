@@ -54,6 +54,9 @@ class LoopedPreset:
     anchor_dropout: float
     pack_len: int
     max_seq_len: int
+    # "layer_tap" preserves legacy Flash-Next BC; "core_exit" (pass exit m_{p-1}) is faster with zero tap memory
+    # and is 100% compatible with beamivalice/sushi + Hibana (alesha-pro v3 export path).
+    mixer_source: str = "layer_tap"
     think_start_id: int = THINK_START_ID
     think_end_id: int = THINK_END_ID
     stop_token_ids: Tuple[int, ...] = (THINK_END_ID, IM_END_ID)
@@ -98,6 +101,7 @@ PRESETS: Dict[str, LoopedPreset] = {
         anchor_dropout=0.0,
         pack_len=24576,
         max_seq_len=24576,
+        mixer_source="layer_tap",  # legacy Flash-Next BC
         vllm_default_ckpt="sliderforthewin/Looped-Qwen3.8-Flash-Next:ckpt_final.safetensors",
         description="Qwen3.8-Flash-Next (qwen4_exp, 48L, D=2560): legacy defaults (Boundary-16 core L16..31, Coda LoRA L32..39).",
     ),
@@ -117,6 +121,7 @@ PRESETS: Dict[str, LoopedPreset] = {
         anchor_dropout=0.25,
         pack_len=16384,
         max_seq_len=16384,
+        mixer_source="core_exit",  # faster cross-pass mixers: zero tap memory, Hibana / sushi compatible
         mlx_model=QWEN4_35B_MLX_MODEL,
         mlx_adapter_default=None,  # stock T=1 unless a loop checkpoint is published / passed explicitly
         vllm_default_ckpt=None,  # stock T=1 fallback in vLLM until an adapter exists

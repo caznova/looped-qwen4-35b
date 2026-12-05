@@ -72,11 +72,19 @@ def main() -> None:
 
     from looped_qwen_next.anchor_store import load_qwen4_fp8_causal_lm_selective
 
-    # Auto-detect VRAM: on >=115 GB H200/B200 keep 51.2 GiB PLE in HBM (`~95.7 GiB`); on 80-96 GB GPUs (`RTX PRO 6000` / `H100 NVL`)
-    # keep PLE in host RAM (`~44.5 GiB` VRAM) so Prelude runs cleanly on ANY >=80 GB GPU!
+    # Auto-detect VRAM per model depth: 40L Qwen4-35B-A3B carries only a ~20.5 GiB PLE (+10.5 GiB L0..11 stem), so on
+    # any >=65 GiB GPU (80 GB H100 NVL, 141 GB H200) the PLE stays 100% in HBM (major Prelude speedup on H100!); the
+    # 48L Flash-Next with its 51.2 GiB PLE still needs >=115 GB (H200/B200). Smaller GPUs park the PLE in host RAM.
+    n_layers_cfg = preset.num_hidden_layers
+    try:
+        raw_cfg = json.loads((Path(args.model_path) / "config.json").read_text(encoding="utf-8"))
+        n_layers_cfg = int(raw_cfg.get("text_config", raw_cfg).get("num_hidden_layers", n_layers_cfg))
+    except (OSError, ValueError, TypeError):
+        pass  # remote HF repo id or unreadable config.json: fall back to the preset depth
+    ple_hbm_floor = 65.0 if n_layers_cfg <= 40 else 115.0
     vram_gib = (torch.cuda.get_device_properties(device).total_memory / (1024**3)) if device.type == "cuda" else 0.0
-    ple_dev = device if (device.type != "cuda" or vram_gib >= 115.0) else torch.device("cpu")
-    print(f"[anchor-init] device={device} vram_gib={vram_gib:.1f} ple_device={ple_dev}", flush=True)
+    ple_dev = device if (device.type != "cuda" or vram_gib >= ple_hbm_floor) else torch.device("cpu")
+    print(f"[anchor-init] device={device} vram_gib={vram_gib:.1f} layers={n_layers_cfg} ple_hbm_floor={ple_hbm_floor:.1f} ple_device={ple_dev}", flush=True)
     print(f"[anchor-init] preset={preset.name} core_start={args.core_start} "
           f"(model {preset.base_model}, {preset.num_hidden_layers}L, D={preset.hidden_size})", flush=True)
 
