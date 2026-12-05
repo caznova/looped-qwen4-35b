@@ -1,6 +1,6 @@
 # Looped-Qwen4-35B-A3B Experiments & MLX-Serve Stack (`exp01`–`exp12`)
 
-Permanent record of all Apple Silicon (`mlx-serve v26.12.1`, M2 Ultra) experiments on **Looped Qwen4-35B-A3B** (V1 `layer_tap` & V2 `core_exit`), SVD-merged Hugging Face LoRA packs, DFlash2 speculative decoding, Dynamic `T=1↔T=2` routing, and Dynamic Route LoRA.
+Permanent record of all Apple Silicon (`mlx-serve v26.12.1`, M1 Ultra 128 GB) experiments on **Looped Qwen4-35B-A3B** (V1 `layer_tap` & V2 `core_exit`), SVD-merged Hugging Face LoRA packs, DFlash2 speculative decoding, Dynamic `T=1↔T=2` routing, and Dynamic Route LoRA.
 
 ## Full Master Ledger
 
