@@ -5,7 +5,7 @@ Phases (idempotent via `<work_dir>/pipeline_state.json`):
   0. setup_and_download       — verify GPU/disk, download OpenUncensored/Qwen4-35B-A3B-Uncensored BF16, prepare prompts
   1. on_policy_dataset        — serve base via vLLM, generate on-policy traces, grade sup, filter refusals on ret, tokenize
   2. boundary12_anchors       — cache Boundary-12 anchors (L0..11 + 20.48B PLE)
-  3. stage1_v4_sft_and_control— train v4 Wide-Open-Channel SFT (350 steps) + matched T=1 Control LoRA (200 steps)
+  3. stage1_v4_sft_and_control— train v4 Wide-Open-Channel SFT (240 steps) + matched T=1 Control LoRA (180 steps)
   4. stage2_rlvr              — Depth-Contrastive GSPO RLVR (80 steps, single-GPU H200)
   5. export_mlx_sidecars      — export pre-folded BF16 MLX sidecars (T=2, T=3) for SFT & RLVR checkpoints
   6. eval_4arm_and_refusal    — 4-arm evaluation (AIME25 + HumanEval + Refusal Rate) + scorecard_4arm.json
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import inspect
 import json
 import os
 import shutil
@@ -171,6 +172,26 @@ def _stop_proc_tree(proc: Optional[subprocess.Popen]) -> None:
     time.sleep(3.0)
 
 
+def build_vllm_launch_attempts(model_path, *, served_name, port, max_model_len,
+                               gpu_mem_util=0.88, max_num_seqs=104,
+                               max_num_batched_tokens=16384):
+    base_cmd = [
+        sys.executable, "-m", "vllm.entrypoints.openai.api_server",
+        "--model", str(model_path), "--served-model-name", served_name,
+        "--host", "127.0.0.1", "--port", str(port), "--trust-remote-code",
+        "--dtype", "bfloat16", "--max-model-len", str(max_model_len),
+        "--gpu-memory-utilization", str(gpu_mem_util),
+    ]
+    engram = ["--engram-config", '{"cpu_offload": true}']
+    return [
+        [*base_cmd, *engram, "--attention-config", '{"indexer_kv_dtype": "fp8"}',
+         "--additional-config", '{"gdn_prefill_backend": "triton"}',
+         "--compilation-config", '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}',
+         "--max-num-seqs", str(max_num_seqs), "--max-num-batched-tokens",
+         str(max_num_batched_tokens), "--no-enable-prefix-caching"],
+        [*base_cmd, *engram], base_cmd,
+    ]
+
 class VLLMServerSession:
     """Managed local vLLM server with automatic engram CPU-offload fallback and guaranteed GPU cleanup."""
 
@@ -198,31 +219,10 @@ class VLLMServerSession:
     def __enter__(self) -> "VLLMServerSession":
         env = os.environ.copy()
         env.update(self.extra_env)
-        base_cmd = [
-            sys.executable,
-            "-m",
-            "vllm.entrypoints.openai.api_server",
-            "--model",
-            str(self.model_path),
-            "--served-model-name",
-            self.served_name,
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(self.port),
-            "--trust-remote-code",
-            "--dtype",
-            "bfloat16",
-            "--max-model-len",
-            str(self.max_model_len),
-            "--gpu-memory-utilization",
-            "0.86",
-            "--enable-prefix-caching",
-        ]
-        attempts = [
-            [*base_cmd, "--engram-config", '{"cpu_offload": true}'],
-            base_cmd,
-        ]
+        attempts = build_vllm_launch_attempts(
+            self.model_path, served_name=self.served_name, port=self.port,
+            max_model_len=self.max_model_len,
+        )
         last_tail = ""
         for idx, cmd in enumerate(attempts):
             _log(f"Starting vLLM (attempt {idx + 1}/{len(attempts)}): {' '.join(cmd)}", self.main_log)
@@ -378,26 +378,25 @@ def _grade_candidate(item: Dict[str, Any], answer: str) -> Tuple[bool, Dict[str,
 
 
 def _pick_best_sft_checkpoint(sft_dir: Path) -> Path:
-    metrics_path = sft_dir / "metrics.jsonl"
-    best_step = None
-    best_nll = float("inf")
-    if metrics_path.is_file():
-        for ln in metrics_path.read_text(encoding="utf-8").splitlines():
-            if not ln.strip():
-                continue
-            try:
-                rec = json.loads(ln)
-            except Exception:
-                continue
-            step = rec.get("step")
-            nll = rec.get("val_nll_t2", rec.get("nll_t2"))
-            if step is not None and nll is not None and int(step) >= 150:
-                cand = sft_dir / f"ckpt_{int(step):04d}.safetensors"
-                if cand.is_file() and float(nll) < best_nll:
-                    best_nll = float(nll)
-                    best_step = cand
-    if best_step is not None:
-        return best_step
+    best = sft_dir / "ckpt_best.safetensors"
+    if best.is_file():
+        return best
+    candidates = []
+    for metadata in sft_dir.glob("ckpt_*.json"):
+        checkpoint = metadata.with_suffix(".safetensors")
+        if not checkpoint.is_file():
+            continue
+        try:
+            val = json.loads(metadata.read_text(encoding="utf-8")).get("val") or {}
+            nll = val.get("nll_t3")
+            if nll is None:
+                nll = val.get("nll_t2")
+            if nll is not None and float("-inf") < float(nll) < float("inf"):
+                candidates.append((float(nll), checkpoint))
+        except (ValueError, TypeError, AttributeError):
+            continue
+    if candidates:
+        return min(candidates)[1]
     ckpts = sorted(sft_dir.glob("ckpt_*.safetensors"))
     if not ckpts:
         raise FileNotFoundError(f"No checkpoints produced in {sft_dir}")
@@ -821,6 +820,13 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 _log("[Phase 0] DRY RUN: download model & prepare prompts", log_path)
             else:
                 _run_cmd(["nvidia-smi"], cwd=repo_dir, log_path=log_path)
+                try:
+                    from looped_qwen_next.model import fla_chunk_gated_delta_rule
+                    if fla_chunk_gated_delta_rule is None:
+                        raise ImportError("FLA GDN kernel unavailable")
+                    _log("[Phase 0] FLA Triton GDN kernel available for CUDA SFT", log_path)
+                except Exception as exc:
+                    _log(f"[Phase 0] WARNING: FLA Triton GDN unavailable ({exc}); SFT may use the slow PyTorch loop. Install: uv pip install --no-deps fla-core flash-linear-attention einops", log_path)
                 if not (model_dir / ".download_complete").is_file():
                     os.environ["HF_HUB_DISABLE_XET"] = "1"
                     os.environ.pop("HF_XET_HIGH_PERFORMANCE", None)
@@ -968,12 +974,17 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
 
                 all_raw = list(existing_raw.values())
                 # Ensure val rows aren't filtered out by refusal check, keep sup passed only
+                dataset_params = inspect.signature(build_dataset).parameters
+                dataset_options = {k: v for k, v in
+                                   (("elide_think_prob", 0.20), ("stop_only", True))
+                                   if k in dataset_params}
                 summary = build_dataset(
                     all_raw,
                     tok,
                     tokenized_jsonl,
                     eval_prompts=eval_prompts,
                     filter_refusals=True,
+                    **dataset_options,
                 )
                 _log(f"[Phase 1] Tokenized dataset summary: {json.dumps(summary)}", log_path)
                 shutil.copy2(tokenized_jsonl.with_suffix(".summary.json"), artifacts_dir / "dataset.summary.json")
@@ -1026,22 +1037,24 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                 "4",
                 "--mixer-layers",
                 "15,19,23,27",
+                "--mixer-source",
+                "core_exit",
                 "--lr",
-                "2.5e-4",
+                "1.0e-4",
                 "--gate-lr-mult",
-                "10",
+                "12",
                 "--lora-lr",
                 "2.5e-5",
                 "--warmup-steps",
-                "25",
+                "15",
                 "--ret-frac",
-                "0.25",
+                "0.22",
                 "--pack-len",
                 str(args.pack_len),
                 "--grad-accum",
-                "2",
+                "4",
                 "--eval-every",
-                "50",
+                "40",
             ]
             _run_cmd(
                 [
@@ -1054,7 +1067,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                     "--freeze-lora-steps",
                     str(args.freeze_lora_steps),
                     "--anchor-dropout",
-                    "0.25",
+                    "0.20",
                     "--steps",
                     str(args.sft_steps),
                     "--abort-check-step",
@@ -1157,7 +1170,7 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                                 raw_ans = res["answer"]
                                 raw_th = res.get("reasoning")
                                 text_out = (
-                                    f"{raw_th}\n</think>\n\n{raw_ans}"
+                                    f"{raw_th}</think>{raw_ans}"
                                     if (eff != "direct" and raw_th is not None)
                                     else raw_ans
                                 )
@@ -1312,6 +1325,20 @@ def run_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
                         dry_run=args.dry_run,
                     )
                     exported_dirs.append(str(out_sub))
+                    if label in ("sft", "rlvr"):
+                        sushi_dir = artifacts_dir / f"sushi_{label}_t{t}"
+                        _run_cmd(
+                            [sys.executable, "scripts/export_mlx_serve_loop.py", "--ckpt", str(ckpt),
+                             "--out-dir", str(sushi_dir), "--num-passes", str(t), "--dtype", "bfloat16",
+                             "--cd-omega", "0.0", "--cd-ref", "first", "--sushi-compat", "--strip-zero-loras"],
+                            cwd=repo_dir, env={"PYTHONPATH": str(repo_dir / "src")},
+                            log_path=log_path, dry_run=args.dry_run,
+                        )
+                        checker = repo_dir / "scripts/check_loop_sidecar.py"
+                        if checker.is_file():
+                            _run_cmd([sys.executable, str(checker), str(sushi_dir)], cwd=repo_dir,
+                                     log_path=log_path, dry_run=args.dry_run)
+                        exported_dirs.append(str(sushi_dir))
             state["artifacts"]["mlx_exports"] = exported_dirs
             _mark("export_mlx_sidecars", "done", exported_dirs=exported_dirs)
 
@@ -1427,9 +1454,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--repo-dir", default="/workspace/looped-qwen4-35b")
     ap.add_argument("--work-dir", default="/workspace/run_out")
     ap.add_argument("--base-model", default="OpenUncensored/Qwen4-35B-A3B-Uncensored")
-    ap.add_argument("--sft-steps", type=int, default=350)
-    ap.add_argument("--freeze-lora-steps", type=int, default=150)
-    ap.add_argument("--control-steps", type=int, default=200)
+    ap.add_argument("--sft-steps", type=int, default=240)
+    ap.add_argument("--freeze-lora-steps", type=int, default=60)
+    ap.add_argument("--control-steps", type=int, default=180)
     ap.add_argument("--rlvr-steps", type=int, default=80)
     ap.add_argument("--pack-len", type=int, default=8192)
     ap.add_argument("--max-seq-len", type=int, default=8192)

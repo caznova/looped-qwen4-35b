@@ -334,10 +334,14 @@ CMD=(
   --model "\$MODEL"
   --hf-overrides '{"architectures":["LoopedQwen4ExpForCausalLM"]}'
   --engram-config '{"cpu_offload": true}'
+  --trust-remote-code
+  --attention-config '{"indexer_kv_dtype": "fp8"}'
+  --additional-config '{"gdn_prefill_backend": "triton"}'
+  --compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}'
   --tensor-parallel-size "\$TP"
   --gpu-memory-utilization "\$GMEM"
-  --max-num-batched-tokens 4096
-  --max-num-seqs 24
+  --max-num-batched-tokens 16384
+  --max-num-seqs 64
   --max-model-len "\$MAX_LEN"
   --host "\$HOST"
   --port "\$PORT"

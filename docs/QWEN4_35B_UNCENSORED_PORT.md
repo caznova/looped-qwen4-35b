@@ -2,6 +2,12 @@
 
 Train against [`OpenUncensored/Qwen4-35B-A3B-Uncensored`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored) in BF16; serve on [`Chungulus/Qwen4-35B-A3B-Uncensored-MLX-6bit`](https://huggingface.co/Chungulus/Qwen4-35B-A3B-Uncensored-MLX-6bit). Run these steps from the repository root. The `fp8` names in the shared CLIs are historical; the 35B training checkpoint is BF16.
 
+## v2 Speed-Preserving Upstream Upgrades
+
+The integrated v2 work ports the two-kernel fused `SlicedLoRALinear`, delayed-HC fusion across extra passes, and Hopper serving with `FULL_DECODE_ONLY`, FP8 indexer KV, Triton GDN and `fla-core`. Install the training kernel with `uv pip install --no-deps fla-core flash-linear-attention einops`; check the Phase 0 warning before SFT. The recipe uses `mixer_source=core_exit`, Issue #3 fixes, and `Qwen4ChatEncoder` with clause elision. Phase-A exports can use `--strip-zero-loras --sushi-compat` for a roughly 22.8 MB sidecar and the MLX zero-LoRA fast skip. These features require the corresponding v2 components in the integrated checkout.
+
+To preserve inference speed, this recipe deliberately excludes `coda_lora_layers=8`, `gate_lora_rank=16`, 16-layer mixers, forced `T=3` serving, and `fp32_lora_eval=True`. Serving remains `T=2` by default.
+
 ## Architecture and Layer Split
 
 | Setting | Flash-Next (`qwen4_exp`) | 35B Uncensored (`qwen4_moe`) |
@@ -50,7 +56,7 @@ python scripts/build_qwen4_35b_dataset.py --help
 Use the integrated builder's CLI to generate and verify responses from the **unadapted OpenUncensored base**, not Flash-Next or a different checkpoint. Pin the model and tokenizer revision, chat template, decoding settings, and split seed. Use a backend sized for full-model generation (including PLE placement); do not size it from the cached-SFT budget. Write the builder's tokenized output to `ROWS` or set `ROWS` to the actual output path. The Boundary-12 consumer requires one JSON object per line with `row_id`, `input_ids`, and `prompt_len`; also set `effort` and `bucket` explicitly. Confirm that prompt tokens are an exact prefix of each complete trace and that truncation retains the answer and intended stopping tokens.
 
 - `sup`: task-verified completions spanning direct and thinking modes. For objective tasks, check answers with a verifier rather than treating every sampled response as a target.
-- `ret`: same-base retention samples, including legitimate sensitive prompts that the unadapted model answers appropriately. Balance these with ordinary prompts and cases where declining or redirecting is appropriate. Keep `bucket: "ret"` through tokenization and anchor creation: SFT uses the frozen teacher distribution on these draws without a supervised CE target. Start with `--ret-frac 0.25` as a sampling target, not a required fraction of raw rows; report the actual mix.
+- `ret`: same-base retention samples, including legitimate sensitive prompts that the unadapted model answers appropriately. Balance these with ordinary prompts and cases where declining or redirecting is appropriate. Keep `bucket: "ret"` through tokenization and anchor creation: SFT uses the frozen teacher distribution on these draws without a supervised CE target. Start with `--ret-frac 0.22` as a sampling target, not a required fraction of raw rows; report the actual mix.
 - `val`: disjoint held-out loss and state-gain checks. Deduplicate by prompt and problem family before splitting. Keep the final capability and refusal-rate evaluation sets out of all three buckets and out of RLVR.
 
 Before scaling up, inspect bucket counts and verified completion samples. Missing `bucket` defaults to `sup` in the anchor producer, so an unlabeled retention set will silently train the wrong objective.
@@ -73,23 +79,23 @@ Run the Cloud GPU wrapper (`bash scripts/run_qwen4_35b_v4_pipeline.sh`) once the
 python scripts/train_fp8_sft.py --preset qwen4-35b-a3b \
   --model-path "$BASE" --anchor-store "$ANCHORS" --out-dir "$RUN_ROOT" \
   --core-start 12 --core-end 28 --coda-lora-layers 4 \
-  --mixer-layers 15,19,23,27 --train-passes 2,3 \
-  --delta-rms-match --freeze-lora-steps 150 --anchor-dropout 0.25 \
-  --lr 2.5e-4 --gate-lr-mult 10 --lora-lr 2.5e-5 --warmup-steps 25 \
-  --ret-frac 0.25 --pack-len 8192 --grad-accum 2 --steps 350 --eval-every 50 \
-  --abort-check-step 150
+  --mixer-layers 15,19,23,27 --mixer-source core_exit --train-passes 2,3 \
+  --delta-rms-match --freeze-lora-steps 60 --anchor-dropout 0.20 \
+  --lr 1.0e-4 --gate-lr-mult 12 --lora-lr 2.5e-5 --warmup-steps 15 \
+  --ret-frac 0.22 --pack-len 8192 --grad-accum 4 --steps 240 --eval-every 40 \
+  --abort-check-step 60
 ```
 
-**Phase A, steps 1–150:** keep Core/Coda LoRA frozen; train the WorkspaceEntry and cross-pass mixers with RMS-matched inter-pass deltas. **Phase B, steps 151–350:** allow Core (including router LoRA) and early-Coda LoRA to refine jointly. On eligible supervised microbatches, anchor dropout forces carry from the previous pass rather than letting the model ignore it. `L32..39` and `lm_head` remain frozen throughout. Confirm that the stop guard uses the base tokenizer's `</think>` and end-of-message token IDs.
+**Phase A, steps 1–60:** keep Core/Coda LoRA frozen; train the WorkspaceEntry and cross-pass mixers with RMS-matched inter-pass deltas. **Phase B, steps 61–240:** allow Core (including router LoRA) and early-Coda LoRA to refine jointly. On eligible supervised microbatches, anchor dropout forces carry from the previous pass rather than letting the model ignore it. `L32..39` and `lm_head` remain frozen throughout. Confirm that the stop guard uses the base tokenizer's `</think>` and end-of-message token IDs.
 
-Ensure the store has `val` rows: the trainer uses validation passes to write checkpoints. Read `metrics.jsonl` at the phase boundary. Check `nll_t2`, `nll_t3`, and `state_gain_t2 = nll_anchor_only_t2 - nll_t2`, alongside gate magnitudes, stop/retention drift, validation NLL, and measured peak VRAM. Large gates alone do not prove recurrence helps. If the trainer's early-abort gate trips, diagnose state transfer and validation coverage before restarting; do not treat a short run as the completed recipe. Keep the chosen checkpoint (the example's final file is `ckpt_0350.safetensors`) and its sibling `.json` together.
+Ensure the store has `val` rows: the trainer uses validation passes to write checkpoints. Read `metrics.jsonl` at the phase boundary. Check `nll_t2`, `nll_t3`, and `state_gain_t2 = nll_anchor_only_t2 - nll_t2`, alongside gate magnitudes, stop/retention drift, validation NLL, and measured peak VRAM. Large gates alone do not prove recurrence helps. If the trainer's early-abort gate trips, diagnose state transfer and validation coverage before restarting; do not treat a short run as the completed recipe. Keep the chosen checkpoint (the example's final file is `ckpt_0240.safetensors`) and its sibling `.json` together.
 
 ## 4. Optional Stage 2: Depth-Contrastive GSPO RLVR
 
 Prepare a separate JSONL of verifier-ready training prompts (for example math with reference answers or coding with tests). Use the trainer's existing prompt and verifier schema; keep the final evaluation prompts out of this file. RLVR generates from the full model and compares looped rollouts to a one-pass same-LoRA control. Verify the port's rollout loader and placement first: the inherited launcher requires two GPUs. Do not assume an H100 that fits cached SFT also fits RLVR.
 
 ```bash
-export CKPT="$RUN_ROOT/ckpt_0350.safetensors"
+export CKPT="$RUN_ROOT/ckpt_0240.safetensors"
 export RLVR_PROMPTS="$RUN_ROOT/rlvr_hard_prompts.jsonl"
 python scripts/train_fp8_rlvr.py --preset qwen4-35b-a3b \
   --model-path "$BASE" --init-ckpt "$CKPT" --prompts-jsonl "$RLVR_PROMPTS" \
@@ -103,9 +109,12 @@ Confirm a small rollout on each depth and validate the rewards before the full r
 Export the chosen adapter on a machine with the project's PyTorch environment. This step pre-folds adapter tensors for the selected depth; it does not quantize the base or extract its PLE.
 
 ```bash
-export CKPT="${CKPT:-$RUN_ROOT/ckpt_0350.safetensors}"
+export CKPT="${CKPT:-$RUN_ROOT/ckpt_0240.safetensors}"
 python scripts/export_mlx_serve_loop.py \
   --ckpt "$CKPT" --out-dir "$RUN_ROOT/mlx_t2" --num-passes 2 --dtype bfloat16
+python scripts/export_mlx_serve_loop.py \
+  --ckpt "$CKPT" --out-dir "$RUN_ROOT/sushi_t2" --num-passes 2 --dtype bfloat16 \
+  --cd-omega 0.0 --cd-ref first --sushi-compat --strip-zero-loras
 ```
 
 Verify `loop_adapter_mlx.safetensors` against the SHA-256 in `loop_adapter_mlx.json`. Check `hidden_size=2048`, `core_start=12`, `core_end=28`, `coda_lora_layers=4`, `num_passes=2`, and support for the `v4` RMS-matching mode in the target consumer. Export separately for `T=3` if needed. Preserve the original checkpoint and metadata for the checkpoint-based server command in step 6; do not substitute the pre-folded tensor file for a training checkpoint.
@@ -117,7 +126,7 @@ On the Mac, download or reuse the pinned Chungulus base and copy the selected ch
 ```bash
 python -m pip install -e '.[mlx]'
 export MLX_MODEL=Chungulus/Qwen4-35B-A3B-Uncensored-MLX-6bit
-export CKPT="$PWD/runs/qwen4_35b_v4/ckpt_0350.safetensors"
+export CKPT="$PWD/runs/qwen4_35b_v4/ckpt_0240.safetensors"
 python scripts/serve_mlx.py --preset qwen4-35b-a3b \
   --model "$MLX_MODEL" --checkpoint "$CKPT" --passes 2 --no-mtp \
   --context 8192 --host 127.0.0.1 --port 11235
@@ -158,7 +167,7 @@ For Arm 2, train a separate adapter with step 3's base, topology, anchor store, 
 python scripts/train_fp8_sft.py --preset qwen4-35b-a3b \
   --model-path "$BASE" --anchor-store "$ANCHORS" --out-dir "$RUN_ROOT/control_t1" \
   --core-start 12 --core-end 28 --coda-lora-layers 4 --mixer-layers 15,19,23,27 \
-  --control-t1 --lr 2.5e-4 --gate-lr-mult 10 --lora-lr 2.5e-5 --warmup-steps 25 \
+  --control-t1 --lr 1.0e-4 --gate-lr-mult 12 --lora-lr 2.5e-5 --warmup-steps 15 \
   --ret-frac 0.25 --pack-len 8192 --grad-accum 2 --steps 200 --eval-every 50
 ```
 
