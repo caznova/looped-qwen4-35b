@@ -591,3 +591,49 @@ def test_mtp_drafter_subdir_discovery_and_load(moe_pack, tmp_path: Path) -> None
     mx.eval(m_lg)
     assert m_lg.shape == (1, 5, 256)
     assert bool(mx.all(mx.isfinite(m_lg.astype(mx.float32))).item())
+
+
+def test_unfolded_mlx_zero_centered_norm_shift_with_outliers() -> None:
+    """Unfolded MLX packs with large channel outliers and drifted final hc_norm
+    must shift all trunk zero-centered norms by +1 without double-shifting folded packs."""
+    from mlx_flash.qwen4_exp_mlx import (
+        Model,
+        ModelArgs,
+        needs_zero_centered_norm_shift,
+    )
+
+    model = Model(ModelArgs.from_dict({"model_type": "qwen4_moe", "text_config": _tiny_text_cfg()}))
+    # Delta (zero-centered) trunk with extreme outliers (max=13.0) and positively drifted final norm (mean=2.37)
+    hc0 = mx.array([-0.4] * 15 + [13.0], dtype=mx.bfloat16)
+    kn3 = mx.array([0.2] * 15 + [2.0], dtype=mx.bfloat16)
+    final_hc = mx.array([2.37] * 16, dtype=mx.bfloat16)
+    gdn_norm = mx.array([0.95] * 16, dtype=mx.bfloat16)
+
+    assert needs_zero_centered_norm_shift("language_model.model.layers.0.attn_hyper_connection.hc_norm.weight", hc0)
+    assert needs_zero_centered_norm_shift("language_model.model.layers.3.self_attn.k_norm.weight", kn3)
+    assert not needs_zero_centered_norm_shift("language_model.model.layers.0.linear_attn.norm.weight", gdn_norm)
+
+    delta_weights = {
+        "language_model.model.layers.0.attn_hyper_connection.hc_norm.weight": hc0,
+        "language_model.model.layers.0.mlp_hyper_connection.hc_norm.weight": mx.full((16,), -0.2, dtype=mx.bfloat16),
+        "language_model.model.layers.3.self_attn.k_norm.weight": kn3,
+        "language_model.model.hyper_connection_mixer.hc_norm.weight": final_hc,
+        "language_model.model.layers.0.linear_attn.norm.weight": gdn_norm,
+    }
+    san_delta = model.sanitize(delta_weights)
+    assert float(san_delta["language_model.model.layers.0.attn_hyper_connection.hc_norm.weight"][0].item()) > 0.5
+    assert float(san_delta["language_model.model.layers.3.self_attn.k_norm.weight"][0].item()) > 1.1
+    assert float(san_delta["language_model.model.hyper_connection_mixer.hc_norm.weight"][0].item()) > 3.3
+    assert abs(float(san_delta["language_model.model.layers.0.linear_attn.norm.weight"][0].item()) - 0.95) < 0.02
+
+    # Folded (1-centered) trunk must NOT be shifted again
+    folded_weights = {
+        "language_model.model.layers.0.attn_hyper_connection.hc_norm.weight": (hc0.astype(mx.float32) + 1.0).astype(mx.bfloat16),
+        "language_model.model.layers.0.mlp_hyper_connection.hc_norm.weight": mx.full((16,), 0.8, dtype=mx.bfloat16),
+        "language_model.model.layers.3.self_attn.k_norm.weight": (kn3.astype(mx.float32) + 1.0).astype(mx.bfloat16),
+        "language_model.model.hyper_connection_mixer.hc_norm.weight": (final_hc.astype(mx.float32) + 1.0).astype(mx.bfloat16),
+        "language_model.model.layers.0.linear_attn.norm.weight": gdn_norm,
+    }
+    san_folded = model.sanitize(folded_weights)
+    assert abs(float(san_folded["language_model.model.layers.0.attn_hyper_connection.hc_norm.weight"][0].item()) - 0.6) < 0.02
+    assert abs(float(san_folded["language_model.model.hyper_connection_mixer.hc_norm.weight"][0].item()) - 3.37) < 0.05

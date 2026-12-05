@@ -114,7 +114,9 @@ def needs_zero_centered_norm_shift(
 
     Honors explicit ``qwen4_norm_convention`` (``"folded"`` vs ``"delta"``) when
     supplied, handles all-zero freshly initialized HF norms (``w == 0`` -> ``True``),
-    and avoids double-shifting 1-centered ``mtplx`` / ``mlx-serve`` norms (including
+    uses the outlier-resistant median (so trained zero-centered norms with large
+    channel outliers like ``max > 10`` still classify as ``delta``), and avoids
+    double-shifting 1-centered ``mtplx`` / folded ``mlx-serve`` norms (including
     split-brain ``mtp.safetensors`` files where ``hc_norm`` is 1-centered while
     ``pre_fc_norm_*`` is 0-centered). Never touches ``linear_attn.norm.weight``.
     """
@@ -124,10 +126,42 @@ def needs_zero_centered_norm_shift(
         return False
     if norm_convention == "delta":
         return True
-    wf = w.astype(mx.float32)
-    mean_v = float(wf.mean().item())
-    max_v = float(wf.max().item())
-    return bool(abs(mean_v) < 0.35 and max_v < 0.75)
+    wf = np.asarray(w.astype(mx.float32))
+    if wf.size == 0:
+        return False
+    med_v = float(np.median(wf))
+    return bool(med_v < 0.5)
+
+
+def _infer_trunk_norm_convention(weights: Dict[str, mx.array]) -> Optional[str]:
+    """Infer checkpoint-wide ``"delta"`` vs ``"folded"`` RMSNorm convention.
+
+    Unfolded MLX-quantized packs (e.g. ``Chungulus/Qwen4-35B-A3B-Uncensored-MLX-5bit``)
+    use ``language_model.model.layers.*`` / ``switch_mlp`` keys while keeping HF
+    zero-centered ``(1 + w)`` RMSNorm weights — including a positively drifted
+    final ``hyper_connection_mixer.hc_norm.weight`` (mean > 2.0 in delta space).
+    Sampling the median across per-layer ``hc_norm`` weights determines one
+    consistent convention for the entire trunk.
+    """
+    layer_medians: List[float] = []
+    fallback_medians: List[float] = []
+    for k, v in weights.items():
+        if v.ndim != 1 or "hyper_connection_mixer" in k:
+            continue
+        if not any(k.endswith(s) for s in ZERO_CENTERED_NORM_SUFFIXES):
+            continue
+        wf = np.asarray(v.astype(mx.float32))
+        if wf.size == 0:
+            continue
+        med = float(np.median(wf))
+        if ".layers." in k and k.endswith(".hc_norm.weight"):
+            layer_medians.append(med)
+        else:
+            fallback_medians.append(med)
+    samples = layer_medians or fallback_medians
+    if not samples:
+        return None
+    return "delta" if float(np.median(samples)) < 0.5 else "folded"
 
 
 @dataclass
@@ -1582,7 +1616,9 @@ class Model(nn.Module):
             k.startswith("model.language_model.") or ".mlp.experts.gate_up_proj" in k
             for k in weights
         )
-        norm_conv = explicit_conv or ("delta" if is_raw_hf else None)
+        norm_conv = explicit_conv or (
+            "delta" if is_raw_hf else _infer_trunk_norm_convention(weights)
+        )
 
         # Dequantize any HF block-wise FP8 (`*_scale_inv`) weight pairs to BF16 first
         deq_inputs = dequantize_fp8_weights(weights)
